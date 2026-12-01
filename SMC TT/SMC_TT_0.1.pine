@@ -1,0 +1,295 @@
+//@version=6
+indicator("SMC TT 0.1 — Structure Engine", shorttitle="SMC TT 0.1", overlay=true, max_labels_count=500, behind_chart=false)
+
+// 0.1: structure only. No trades, signals, alerts or backtest.
+// All events are processed in chronological order with a fixed two-bar delay.
+// A pivot is known only after its two right-hand candles have closed.
+
+string g1 = "Структура"
+bool showSwing = input.bool(true, "Показывать Swing", group=g1)
+bool showInternal = input.bool(true, "Показывать Internal", group=g1)
+float breakATR = input.float(0.20, "Минимальное закрытие за уровнем (ATR)", minval=0.0, maxval=2.0, step=0.05, group=g1)
+bool equalPlateau = input.bool(true, "Равные соседние экстремумы: последняя свеча", group=g1, tooltip="Если вершина или дно плоские, используем последнюю свечу с этой ценой. Справа обе свечи должны быть строго ниже/выше.")
+bool showEqual = input.bool(true, "Показывать EQH / EQL", group=g1)
+bool showSeed = input.bool(false, "Показывать начальные H / L", group=g1)
+
+string g2 = "Оформление"
+float swingGap = input.float(0.85, "Отступ Swing (ATR)", minval=0.1, step=0.05, group=g2)
+float internalGap = input.float(0.30, "Отступ Internal (ATR)", minval=0.05, step=0.05, group=g2)
+color swingColor = input.color(color.black, "Цвет букв Swing", group=g2)
+int swingLimit = input.int(140, "Количество меток Swing", minval=10, maxval=180, group=g2)
+int internalLimit = input.int(280, "Количество меток Internal", minval=10, maxval=300, group=g2)
+bool showLevels = input.bool(false, "Диагностика: границы Swing", group=g2)
+bool showPanel = input.bool(false, "Диагностика: состояние структуры", group=g2)
+
+type Pivot
+    int idx
+    int stamp
+    float price
+    float vol
+
+var array<Pivot> highs = array.new<Pivot>()
+var array<Pivot> lows = array.new<Pivot>()
+var array<label> swingLabels = array.new<label>()
+var array<label> internalLabels = array.new<label>()
+
+classify(Pivot p, Pivot old, bool isHigh) =>
+    string result = isHigh ? "H" : "L"
+    if not na(old)
+        float diff = p.price - old.price
+        result := math.abs(diff) < syminfo.mintick * 0.5 ? (isHigh ? "EQH" : "EQL") : isHigh ? (diff > 0 ? "HH" : "LH") : (diff > 0 ? "HL" : "LL")
+    result
+
+drawPoint(Pivot p, string tag, bool isHigh, bool external, string reason) =>
+    bool visible = (external ? showSwing : showInternal) and (showEqual or (tag != "EQH" and tag != "EQL")) and (showSeed or (tag != "H" and tag != "L"))
+    if visible
+        float gap = external ? math.max(swingGap, internalGap + 0.35) : internalGap
+        float y = p.price + (isHigh ? 1.0 : -1.0) * math.max(p.vol * gap, syminfo.mintick * 3)
+        string tip = (external ? "Swing " : "Internal ") + tag + "\nЦена: " + str.tostring(p.price, format.mintick) + "\nПодтверждение: через " + str.tostring(bar_index - p.idx) + " св.\n" + reason
+        label id = label.new(p.stamp, y, tag, xloc=xloc.bar_time, yloc=yloc.price, color=external ? color.new(color.black, 100) : color.black, style=external ? label.style_none : label.style_label_center, textcolor=external ? swingColor : color.white, size=external ? size.large : size.small, tooltip=tip, text_formatting=text.format_bold)
+        if external
+            array.push(swingLabels, id)
+            if array.size(swingLabels) > swingLimit
+                label.delete(array.shift(swingLabels))
+        else
+            array.push(internalLabels, id)
+            if array.size(internalLabels) > internalLimit
+                label.delete(array.shift(internalLabels))
+    0
+
+// Pick the most extreme confirmed five-bar pivot strictly between two event bars.
+// On ties the later pivot wins. Never use a pivot on the breakout candle itself:
+// OHLC alone cannot establish whether its opposite wick happened before the break.
+findExtreme(array<Pivot> points, int afterBar, int beforeBar, bool isHigh) =>
+    Pivot best = na
+    int n = array.size(points)
+    if n > 0
+        for j = n - 1 to 0
+            Pivot p = array.get(points, j)
+            if p.idx <= afterBar
+                break
+            if p.idx < beforeBar
+                if na(best)
+                    best := p
+                else if (isHigh ? p.price > best.price : p.price < best.price)
+                    best := p
+    best
+
+type InternalState
+    Pivot hi = na
+    Pivot lo = na
+    Pivot candidate = na
+    int side = 0
+    int trend = 0
+    string hiClass = ""
+    string loClass = ""
+
+method reset(InternalState s, Pivot hi, Pivot lo) =>
+    s.hi := hi
+    s.lo := lo
+    s.candidate := na
+    s.side := 0
+    s.trend := 0
+    s.hiClass := ""
+    s.loClass := ""
+    0
+
+method commit(InternalState s, string reason) =>
+    if s.side != 0 and not na(s.candidate)
+        bool isHigh = s.side == 1
+        string tag = classify(s.candidate, isHigh ? s.hi : s.lo, isHigh)
+        drawPoint(s.candidate, tag, isHigh, false, reason)
+        if isHigh
+            s.hi := s.candidate
+            s.hiClass := tag
+        else
+            s.lo := s.candidate
+            s.loClass := tag
+        s.candidate := na
+        s.side := 0
+    0
+
+method ingest(InternalState s, Pivot p, int side) =>
+    if s.side == 0
+        s.candidate := p
+        s.side := side
+    else if s.side == side
+        if side == 1 ? p.price >= s.candidate.price : p.price <= s.candidate.price
+            s.candidate := p
+    else
+        s.commit("Подтверждён противоположным пятисвечным экстремумом")
+        s.candidate := p
+        s.side := side
+    0
+
+var Pivot swingHigh = na
+var Pivot swingLow = na
+var int trend = 0
+var int pending = 0
+var float pendingExtreme = na
+var InternalState inside = InternalState.new()
+
+float atr = ta.atr(14)
+bool seeded = not na(swingHigh) and not na(swingLow)
+
+if barstate.isconfirmed and bar_index >= 4
+    int e = bar_index - 2
+    float eh = high[2]
+    float el = low[2]
+    float ec = close[2]
+    float ev = math.max(nz(atr[2], eh - el), syminfo.mintick)
+    float threshold = math.max(nz(atr[3], ev), syminfo.mintick) * breakATR
+
+    bool highLeft = equalPlateau ? eh >= high[3] and eh >= high[4] : eh > high[3] and eh > high[4]
+    bool lowLeft = equalPlateau ? el <= low[3] and el <= low[4] : el < low[3] and el < low[4]
+    bool isPH = highLeft and eh > high[1] and eh > high
+    bool isPL = lowLeft and el < low[1] and el < low
+    Pivot ph = na
+    Pivot pl = na
+    if isPH
+        ph := Pivot.new(e, time[2], eh, ev)
+        array.push(highs, ph)
+    if isPL
+        pl := Pivot.new(e, time[2], el, ev)
+        array.push(lows, pl)
+
+    if not seeded
+        // Build an initial range from two distinct pivot bars, without guessing trend.
+        if na(swingHigh) and na(swingLow)
+            if isPH and not isPL
+                swingHigh := ph
+            else if isPL and not isPH
+                swingLow := pl
+        else if na(swingLow)
+            if isPL
+                swingLow := pl
+            else if isPH and eh >= swingHigh.price
+                swingHigh := ph
+        else if na(swingHigh)
+            if isPH
+                swingHigh := ph
+            else if isPL and el <= swingLow.price
+                swingLow := pl
+        if not na(swingHigh) and not na(swingLow)
+            if swingHigh.price > swingLow.price
+                drawPoint(swingHigh, "H", true, true, "Начальная граница")
+                drawPoint(swingLow, "L", false, true, "Начальная граница")
+                inside.reset(swingHigh, swingLow)
+            else
+                // Gap between pivot bars can yield an inverted seed. Start again.
+                swingHigh := isPH and not isPL ? ph : na
+                swingLow := isPL and not isPH ? pl : na
+    else
+        // A wick or a shallow close is not a confirmed structural break.
+        bool upBreak = pending != 1 and ec > swingHigh.price and ec - swingHigh.price >= threshold
+        bool downBreak = pending != -1 and ec < swingLow.price and swingLow.price - ec >= threshold
+        bool changed = false
+
+        if upBreak
+            // Promote the lowest confirmed correction pivot after the broken high.
+            Pivot origin = findExtreme(lows, swingHigh.idx, e, false)
+            if not na(origin)
+                if origin.idx > swingLow.idx and origin.price < ec
+                    string tag = classify(origin, swingLow, false)
+                    drawPoint(origin, tag, false, true, "Минимум движения, подтвердившего пробой верхней границы")
+                    swingLow := origin
+            trend := 1
+            pending := 1
+            pendingExtreme := eh
+            inside.reset(swingHigh, swingLow)
+            changed := true
+        else if downBreak
+            Pivot origin = findExtreme(highs, swingLow.idx, e, true)
+            if not na(origin)
+                if origin.idx > swingHigh.idx and origin.price > ec
+                    string tag = classify(origin, swingHigh, true)
+                    drawPoint(origin, tag, true, true, "Максимум движения, подтвердившего пробой нижней границы")
+                    swingHigh := origin
+            trend := -1
+            pending := -1
+            pendingExtreme := el
+            inside.reset(swingHigh, swingLow)
+            changed := true
+
+        // Once the range breaks, wait for the actual new extreme to be confirmed.
+        // Confirm only a pivot at the running extreme, not an arbitrary small pullback.
+        if pending == 1
+            pendingExtreme := math.max(pendingExtreme, eh)
+            if isPH and eh >= pendingExtreme and eh > swingLow.price
+                string tag = classify(ph, swingHigh, true)
+                drawPoint(ph, tag, true, true, "Новый подтверждённый максимум внешнего импульса")
+                swingHigh := ph
+                pending := 0
+                pendingExtreme := na
+                inside.reset(swingHigh, swingLow)
+                changed := true
+        else if pending == -1
+            pendingExtreme := math.min(pendingExtreme, el)
+            if isPL and el <= pendingExtreme and el < swingHigh.price
+                string tag = classify(pl, swingLow, false)
+                drawPoint(pl, tag, false, true, "Новый подтверждённый минимум внешнего импульса")
+                swingLow := pl
+                pending := 0
+                pendingExtreme := na
+                inside.reset(swingHigh, swingLow)
+                changed := true
+
+        // Internal is the same five-bar pivot mechanism, constrained to the
+        // current confirmed external range, not a smaller timeframe.
+        // Simultaneous high+low pivot bars are skipped internally: OHLC order unknown.
+        if not changed and pending == 0
+            if isPH and not isPL and eh > swingLow.price and eh < swingHigh.price
+                inside.ingest(ph, 1)
+            else if isPL and not isPH and el > swingLow.price and el < swingHigh.price
+                inside.ingest(pl, -1)
+
+            bool hasInnerHigh = inside.hi.idx != swingHigh.idx
+            bool hasInnerLow = inside.lo.idx != swingLow.idx
+            bool innerUp = hasInnerHigh and ec > inside.hi.price and ec - inside.hi.price >= threshold
+            bool innerDown = hasInnerLow and ec < inside.lo.price and inside.lo.price - ec >= threshold
+            bool candidateLH = false
+            bool candidateHL = false
+            if not na(inside.candidate)
+                candidateLH := inside.side == 1 and inside.candidate.price < inside.hi.price and inside.candidate.idx > inside.lo.idx
+                candidateHL := inside.side == -1 and inside.candidate.price > inside.lo.price and inside.candidate.idx > inside.hi.idx
+
+            // A failed high/low followed by a local break initializes the inner trend.
+            // Subsequently a break of the opposite inner boundary changes its direction.
+            if innerUp and (inside.trend == -1 or inside.trend == 0 and (inside.loClass == "HL" or candidateHL))
+                if inside.side == -1
+                    inside.commit("Подтверждён внутренним пробоем вверх")
+                inside.trend := 1
+            else if innerDown and (inside.trend == 1 or inside.trend == 0 and (inside.hiClass == "LH" or candidateLH))
+                if inside.side == 1
+                    inside.commit("Подтверждён внутренним пробоем вниз")
+                inside.trend := -1
+
+float activeHigh = na
+float activeLow = na
+if not na(swingHigh) and not na(swingLow)
+    activeHigh := pending == 1 ? na : swingHigh.price
+    activeLow := pending == -1 ? na : swingLow.price
+
+plot(showLevels ? activeHigh : na, "Верхняя граница Swing", color=color.new(color.black, 25), linewidth=1, style=plot.style_stepline)
+plot(showLevels ? activeLow : na, "Нижняя граница Swing", color=color.new(color.black, 25), linewidth=1, style=plot.style_stepline)
+
+var table dashboard = table.new(position.top_right, 2, 4, bgcolor=color.white, frame_color=color.gray, frame_width=1)
+dirText(int d) =>
+    d == 1 ? "Бычья" : d == -1 ? "Медвежья" : "Не определена"
+dirColor(int d) =>
+    d == 1 ? color.rgb(20, 112, 78) : d == -1 ? color.rgb(171, 45, 45) : color.gray
+
+if barstate.islast
+    if showPanel
+        string kind = inside.trend == 0 or trend == 0 ? "—" : inside.trend == trend ? "Minor" : "Sub"
+        string phase = pending == 1 ? "Ждём Swing High" : pending == -1 ? "Ждём Swing Low" : "Диапазон"
+        table.cell(dashboard, 0, 0, "SMC TT 0.1", text_color=color.black, text_size=size.small)
+        table.cell(dashboard, 1, 0, timeframe.period, text_color=color.black, text_size=size.small)
+        table.cell(dashboard, 0, 1, "Swing", text_color=color.black)
+        table.cell(dashboard, 1, 1, dirText(trend), text_color=dirColor(trend))
+        table.cell(dashboard, 0, 2, "Internal / " + kind, text_color=color.black)
+        table.cell(dashboard, 1, 2, dirText(inside.trend), text_color=dirColor(inside.trend))
+        table.cell(dashboard, 0, 3, "Состояние", text_color=color.black)
+        table.cell(dashboard, 1, 3, phase, text_color=color.black)
+    else
+        table.clear(dashboard, 0, 0, 1, 3)
