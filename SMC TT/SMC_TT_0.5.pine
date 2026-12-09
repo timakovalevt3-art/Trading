@@ -1,0 +1,340 @@
+//@version=6
+indicator("SMC TT 0.5 — Structure & Protected Levels", shorttitle="SMC TT 0.5", overlay=true, max_labels_count=500, max_lines_count=300, behind_chart=false)
+
+// 0.5: retain geometric swing selection; persistent structural break targets.
+// Both levels share the same five-bar confirmed pivot stream.
+// Swing uses the candidate's ATR, independent of total impulse length.
+// HH/HL/LH/LL classify geometry; BOS/CHoCH use confirmed levels and closed bars.
+string g1 = "Структура"
+bool showSwing = input.bool(true, "Показывать Swing", group=g1)
+bool showInternal = input.bool(true, "Показывать Internal", group=g1)
+float swingATR = input.float(2.0, "Минимальное встречное движение Swing (ATR)", minval=0.25, maxval=10, step=0.25, group=g1, tooltip="От противоположного подтверждённого пятисвечного экстремума до кандидата Swing. ATR берётся на свече кандидата. Не зависит от длины предыдущего импульса.")
+bool showEqual = input.bool(false, "Показывать EQH / EQL", group=g1)
+bool showSeed = input.bool(false, "Показывать начальные H / L", group=g1)
+
+string gb = "BOS / CHoCH"
+bool showSwingBreaks = input.bool(true, "Показывать BOS / CHoCH Swing", group=gb)
+bool showInnerBreaks = input.bool(true, "Показывать BOS / CHoCH Internal", group=gb)
+float breakATR = input.float(0.20, "Глубина закрытия за уровнем (ATR)", minval=0.0, maxval=2.0, step=0.05, group=gb)
+bool showInitialBreak = input.bool(false, "Показывать первый пробой (INIT)", group=gb)
+bool showProtected = input.bool(false, "Показывать действующие защищённые уровни", group=gb)
+bool showTargets = input.bool(false, "Показывать действующие цели BOS", group=gb)
+int swingBreakLimit = input.int(55, "История пробоев Swing", minval=5, maxval=70, group=gb)
+int innerBreakLimit = input.int(70, "История пробоев Internal", minval=5, maxval=85, group=gb)
+
+string g2 = "Оформление"
+float swingGap = input.float(0.55, "Отступ Swing (ATR)", minval=0.05, step=0.05, group=g2)
+float internalGap = input.float(0.22, "Отступ Internal (ATR)", minval=0.05, step=0.05, group=g2)
+color swingColor = input.color(color.black, "Цвет Swing", group=g2)
+int swingLimit = input.int(100, "Лимит меток Swing", minval=10, maxval=140, group=g2)
+int innerLimit = input.int(150, "Лимит меток Internal", minval=10, maxval=200, group=g2)
+bool showPanel = input.bool(false, "Диагностика структуры", group=g2)
+bool showPending = input.bool(false, "Показывать потенциальный Swing (?)", group=g2)
+
+type Point
+    int idx
+    int stamp
+    float price
+    float vol
+
+var array<label> swingLabels = array.new<label>()
+var array<label> innerLabels = array.new<label>()
+var array<int> innerKeys = array.new<int>()
+var array<int> externalKeys = array.new<int>()
+
+pointKey(Point p, int side) =>
+    p.idx * 2 + (side == 1 ? 1 : 0)
+
+pointTag(Point p, Point old, int side) =>
+    string tag = side == 1 ? "H" : "L"
+    if not na(old)
+        float diff = p.price - old.price
+        tag := math.abs(diff) < syminfo.mintick * 0.5 ? (side == 1 ? "EQH" : "EQL") : side == 1 ? (diff > 0 ? "HH" : "LH") : (diff > 0 ? "HL" : "LL")
+    tag
+
+visibleTag(string tag) =>
+    (showEqual or (tag != "EQH" and tag != "EQL")) and (showSeed or (tag != "H" and tag != "L"))
+
+drawPoint(Point p, int side, string tag, bool external, string reason) =>
+    int key = pointKey(p, side)
+    if external
+        // Promotion removes only the duplicate INTERNAL drawing, not a confirmed
+        // swing. The internal event remains in the pivot history/state.
+        int found = array.indexof(innerKeys, key)
+        if found >= 0 and showSwing and visibleTag(tag)
+            label.delete(array.remove(innerLabels, found))
+            array.remove(innerKeys, found)
+        if showSwing and visibleTag(tag)
+            array.push(externalKeys, key)
+            if array.size(externalKeys) > 2000
+                array.shift(externalKeys)
+    bool visible = (external ? showSwing : showInternal and (not showSwing or not array.includes(externalKeys, key))) and visibleTag(tag)
+    if visible
+        float offset = math.max(p.vol * (external ? swingGap : internalGap), syminfo.mintick * 3)
+        float y = p.price + side * offset
+        string tip = (external ? "Swing " : "Internal ") + tag + "\nЦена: " + str.tostring(p.price, format.mintick) + "\nПодтверждён через " + str.tostring(bar_index - p.idx) + " св.\n" + reason
+        label id = label.new(p.stamp, y, tag, xloc=xloc.bar_time, yloc=yloc.price, color=external ? color.new(color.black, 100) : color.black, style=external ? label.style_none : label.style_label_center, textcolor=external ? swingColor : color.white, size=external ? size.normal : size.tiny, tooltip=tip, text_formatting=text.format_bold)
+        if external
+            array.push(swingLabels, id)
+            if array.size(swingLabels) > swingLimit
+                label.delete(array.shift(swingLabels))
+        else
+            array.push(innerLabels, id)
+            array.push(innerKeys, key)
+            if array.size(innerLabels) > innerLimit
+                label.delete(array.shift(innerLabels))
+                array.shift(innerKeys)
+    0
+
+type Structure
+    Point hi = na
+    Point lo = na
+    Point candidate = na
+    int side = 0
+    string highTag = ""
+    string lowTag = ""
+
+method commitPoint(Structure s, bool external) =>
+    if s.side != 0 and not na(s.candidate)
+        Point p = s.candidate
+        string tag = pointTag(p, s.side == 1 ? s.hi : s.lo, s.side)
+        drawPoint(p, s.side, tag, external, external ? "Подтверждён встречным пятисвечным экстремумом и локальной амплитудой ATR" : "Подтверждён противоположным пятисвечным экстремумом")
+        if s.side == 1
+            s.hi := p
+            s.highTag := tag
+        else
+            s.lo := p
+            s.lowTag := tag
+    0
+
+method ingest(Structure s, Point p, int side, bool external, float multiplier) =>
+    if s.side == 0
+        s.candidate := p
+        s.side := side
+    else if s.side == side
+        // Only a more extreme point extends an unfinished movement.
+        if side * (p.price - s.candidate.price) >= 0
+            s.candidate := p
+    else
+        float distance = s.side * (s.candidate.price - p.price)
+        float required = external ? math.max(s.candidate.vol * multiplier, syminfo.mintick) : syminfo.mintick
+        if distance >= required
+            s.commitPoint(external)
+            s.candidate := p
+            s.side := side
+    0
+
+method direction(Structure s) =>
+    s.highTag == "HH" and s.lowTag == "HL" ? 1 : s.highTag == "LH" and s.lowTag == "LL" ? -1 : 0
+
+// The last geometric pivot is not the active structural target.
+// Lock a target until a qualifying close consumes it. A more extreme
+// unbroken pivot can be queued for the next event, never replace the target.
+// Protection is the actual opposite extreme between target and break,
+// excluding the breakout candle (intrabar sequence unknown).
+type BreakState
+    int bias = 0
+    Point protectedPoint = na
+    Point upper = na
+    Point lower = na
+    Point queuedHigh = na
+    Point queuedLow = na
+    Point lastBroken = na
+    int lastEvent = -1
+    int seenHigh = -1
+    int seenLow = -1
+
+// Bounded ring of closed candles; no future data or negative indices.
+const int HISTORY = 12000
+var array<Point> rawHigh = array.new<Point>(HISTORY, na)
+var array<Point> rawLow = array.new<Point>(HISTORY, na)
+
+var array<line> extBreakLines = array.new<line>()
+var array<label> extBreakLabels = array.new<label>()
+var array<line> intBreakLines = array.new<line>()
+var array<label> intBreakLabels = array.new<label>()
+
+drawBreak(Point p, int direction, string tag, bool external, float vol) =>
+    color ink = external ? swingColor : color.rgb(100, 100, 100)
+    line ln = line.new(p.stamp, p.price, time, p.price, xloc=xloc.bar_time, extend=extend.none, color=ink, style=external ? line.style_solid : line.style_dashed, width=external ? 2 : 1)
+    int middle = p.stamp + int((time - p.stamp) / 2)
+    float y = p.price + direction * math.max(vol * (external ? 0.18 : 0.10), syminfo.mintick * 2)
+    string tip = (external ? "Swing " : "Internal ") + tag + "\nУровень: " + str.tostring(p.price, format.mintick) + "\nЗакрытие: " + str.tostring(close, format.mintick) + "\n" + (tag == "CHoCH" ? "Пробой защищённого экстремума" : tag == "BOS" ? "Продолжение установленного направления" : "Первый пробой: инициализация направления")
+    label lb = label.new(middle, y, tag, xloc=xloc.bar_time, yloc=yloc.price, style=label.style_none, textcolor=ink, size=external ? size.small : size.tiny, tooltip=tip, text_formatting=text.format_bold)
+    if external
+        array.push(extBreakLines, ln)
+        array.push(extBreakLabels, lb)
+        if array.size(extBreakLines) > swingBreakLimit
+            line.delete(array.shift(extBreakLines))
+            label.delete(array.shift(extBreakLabels))
+    else
+        array.push(intBreakLines, ln)
+        array.push(intBreakLabels, lb)
+        if array.size(intBreakLines) > innerBreakLimit
+            line.delete(array.shift(intBreakLines))
+            label.delete(array.shift(intBreakLabels))
+    0
+
+// Direction-signed comparisons make bullish and bearish logic symmetric.
+method offer(BreakState b, Point p, int side) =>
+    if not na(p)
+        bool unseen = side == 1 ? p.idx > b.seenHigh : p.idx > b.seenLow
+        if unseen
+            if side == 1
+                b.seenHigh := p.idx
+            else
+                b.seenLow := p.idx
+            bool eligible = b.bias == 0
+            if b.bias == side and not na(b.lastBroken)
+                eligible := p.idx > b.lastBroken.idx and side * (p.price - b.lastBroken.price) > 0
+            if eligible
+                Point active = side == 1 ? b.upper : b.lower
+                Point queued = side == 1 ? b.queuedHigh : b.queuedLow
+                if na(active)
+                    if side == 1
+                        b.upper := p
+                    else
+                        b.lower := p
+                else if p.idx > active.idx and side * (p.price - active.price) > 0
+                    if na(queued) or side * (p.price - queued.price) >= 0
+                        if side == 1
+                            b.queuedHigh := p
+                        else
+                            b.queuedLow := p
+    0
+
+// Select the actual extreme after the broken point and before this close.
+// A bounded history is explicit: an incomplete scan cannot claim protection.
+originBetween(Point broken, int d) =>
+    Point best = na
+    if bar_index - broken.idx <= HISTORY and bar_index > broken.idx + 1
+        for i = broken.idx + 1 to bar_index - 1
+            Point p = d == 1 ? array.get(rawLow, i % HISTORY) : array.get(rawHigh, i % HISTORY)
+            if not na(p) and p.idx == i
+                if d * (broken.price - p.price) > 0
+                    if na(best) or d * (p.price - best.price) <= 0
+                        best := p
+    best
+
+qualifies(Point p, int d, float margin) =>
+    bool ok = false
+    if not na(p)
+        float depth = d * (close - p.price)
+        ok := depth > 0 and depth >= margin
+    ok
+
+// An armed target is consumed at most once. A newly armed target can be
+// confirmed by a close already beyond it; event time is detection time,
+// never retroactively drawn to an earlier breakout.
+method processBreak(BreakState b, Structure s, bool external, float margin, float vol, bool allowDraw, int duplicateKey) =>
+    Point upper = b.bias == -1 ? b.protectedPoint : b.upper
+    Point lower = b.bias == 1 ? b.protectedPoint : b.lower
+    bool up = qualifies(upper, 1, margin)
+    bool down = qualifies(lower, -1, margin)
+    int key = -1
+    if up != down
+        int d = up ? 1 : -1
+        Point level = up ? upper : lower
+        bool init = b.bias == 0
+        bool reversal = b.bias == -d
+        string tag = init ? "INIT" : reversal ? "CHoCH" : "BOS"
+        Point origin = originBetween(level, d)
+        // Do not block a real break merely because no opposite pivot exists.
+        // On continuation retain old protection only when no fresh origin exists.
+        if not na(origin) or init or reversal
+            b.protectedPoint := origin
+        Point next = d == 1 ? b.queuedHigh : b.queuedLow
+        // Old directional queues are invalid after reversal.
+        if reversal
+            next := na
+        if na(next)
+            Point recent = d == 1 ? s.hi : s.lo
+            if not na(recent) and recent.idx > level.idx and d * (recent.price - level.price) > 0
+                next := recent
+        b.bias := d
+        b.lastBroken := level
+        b.lastEvent := bar_index
+        b.upper := d == 1 ? next : na
+        b.lower := d == -1 ? next : na
+        b.queuedHigh := na
+        b.queuedLow := na
+        key := pointKey(level, d)
+        if allowDraw and (not init or showInitialBreak) and key != duplicateKey
+            drawBreak(level, d, tag, external, vol)
+    key
+
+var BreakState swingBreak = BreakState.new()
+var BreakState innerBreak = BreakState.new()
+
+var Structure swing = Structure.new()
+var Structure inside = Structure.new()
+float atr = ta.atr(14)
+
+if barstate.isconfirmed
+    float rawVol = math.max(nz(atr, high - low), syminfo.mintick)
+    array.set(rawHigh, bar_index % HISTORY, Point.new(bar_index, time, high, rawVol))
+    array.set(rawLow, bar_index % HISTORY, Point.new(bar_index, time, low, rawVol))
+    if bar_index >= 4
+        float v = math.max(nz(atr[1], high[1] - low[1]), syminfo.mintick)
+        int e = bar_index - 2
+        float eh = high[2]
+        float el = low[2]
+        float ev = math.max(nz(atr[2], eh - el), syminfo.mintick)
+        bool isPH = eh >= high[3] and eh >= high[4] and eh > high[1] and eh > high
+        bool isPL = el <= low[3] and el <= low[4] and el < low[1] and el < low
+        if (isPH or isPL) and not (isPH and isPL)
+            int side = isPH ? 1 : -1
+            Point p = Point.new(e, time[2], isPH ? eh : el, ev)
+            swing.ingest(p, side, true, swingATR)
+            inside.ingest(p, side, false, 0.0)
+
+        // Commit first, then arm newly available confirmed endpoints.
+        // Both pivot confirmation and breakout evaluation use this closed bar.
+        swingBreak.offer(swing.hi, 1)
+        swingBreak.offer(swing.lo, -1)
+        innerBreak.offer(inside.hi, 1)
+        innerBreak.offer(inside.lo, -1)
+        int extKey = swingBreak.processBreak(swing, true, v * breakATR, v, showSwing and showSwingBreaks, -1)
+        int suppressKey = showSwing and showSwingBreaks ? extKey : -1
+        innerBreak.processBreak(inside, false, v * breakATR, v, showInternal and showInnerBreaks, suppressKey)
+
+levelPrice(Point p) =>
+    na(p) ? na : p.price
+
+plot(showSwing and showProtected ? levelPrice(swingBreak.protectedPoint) : na, "Защита Swing", color=color.rgb(180, 90, 45), style=plot.style_stepline)
+plot(showInternal and showProtected ? levelPrice(innerBreak.protectedPoint) : na, "Защита Internal", color=color.new(color.rgb(180, 90, 45), 50), style=plot.style_stepline)
+plot(showSwing and showTargets ? levelPrice(swingBreak.bias == 1 ? swingBreak.upper : swingBreak.bias == -1 ? swingBreak.lower : na) : na, "Цель BOS Swing", color=color.rgb(45, 115, 160), style=plot.style_stepline)
+plot(showInternal and showTargets ? levelPrice(innerBreak.bias == 1 ? innerBreak.upper : innerBreak.bias == -1 ? innerBreak.lower : na) : na, "Цель BOS Internal", color=color.new(color.rgb(45, 115, 160), 50), style=plot.style_stepline)
+
+var label pendingLabel = na
+var table panel = table.new(position.top_right, 2, 6, bgcolor=color.white, frame_color=color.gray, frame_width=1)
+
+dirText(int d) =>
+    d == 1 ? "Бычья" : d == -1 ? "Медвежья" : "Не определена"
+
+if barstate.islast
+    if not na(pendingLabel)
+        label.delete(pendingLabel)
+        pendingLabel := na
+    if showSwing and showPending and not na(swing.candidate)
+        Point p = swing.candidate
+        float y = p.price + swing.side * math.max(p.vol * swingGap, syminfo.mintick * 3)
+        pendingLabel := label.new(p.stamp, y, swing.side == 1 ? "H?" : "L?", xloc=xloc.bar_time, yloc=yloc.price, style=label.style_none, textcolor=color.gray, size=size.normal, tooltip="Потенциальный экстремум; может измениться до подтверждения.")
+    if showPanel
+        int sd = swingBreak.bias
+        int id = innerBreak.bias
+        string kind = sd == 0 or id == 0 ? "—" : sd == id ? "Minor" : "Sub"
+        table.cell(panel, 0, 0, "SMC TT 0.5", text_color=color.black)
+        table.cell(panel, 1, 0, timeframe.period, text_color=color.black)
+        table.cell(panel, 0, 1, "Swing", text_color=color.black)
+        table.cell(panel, 1, 1, dirText(sd), text_color=color.black)
+        table.cell(panel, 0, 2, "Internal / " + kind, text_color=color.black)
+        table.cell(panel, 1, 2, dirText(id), text_color=color.black)
+        table.cell(panel, 0, 3, "Фильтр Swing", text_color=color.black)
+        table.cell(panel, 1, 3, str.tostring(swingATR) + " ATR", text_color=color.black)
+        table.cell(panel, 0, 4, "Защита Swing", text_color=color.black)
+        table.cell(panel, 1, 4, str.tostring(levelPrice(swingBreak.protectedPoint), format.mintick), text_color=color.black)
+        table.cell(panel, 0, 5, "Цель BOS Swing", text_color=color.black)
+        table.cell(panel, 1, 5, str.tostring(levelPrice(sd == 1 ? swingBreak.upper : sd == -1 ? swingBreak.lower : na), format.mintick), text_color=color.black)
+    else
+        table.clear(panel, 0, 0, 1, 5)
