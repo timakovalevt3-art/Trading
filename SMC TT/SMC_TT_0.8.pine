@@ -1,0 +1,478 @@
+//@version=6
+indicator("SMC TT 0.8 — FVG & Order Blocks", shorttitle="SMC TT 0.8", overlay=true, max_labels_count=500, max_lines_count=250, max_boxes_count=300, behind_chart=false)
+
+// 0.7: alternating local pivots first, external pivots selected from that stream.
+// Pivot selection never pauses while a BOS or CHoCH is pending.
+// Closed bars only; recognition may lag the actual extremum.
+string gs = "Структура"
+bool showSwing = input.bool(false, "Показывать Swing", group=gs)
+bool showInner = input.bool(false, "Показывать Internal", group=gs)
+bool useSimple = input.bool(true, "Учитывать простую коррекцию Swing", group=gs)
+float simpleATR = input.float(2.0, "Простая коррекция (ATR)", minval=0.25, maxval=10, step=0.25, group=gs, tooltip="Swing подтверждается локальным встречным движением в ATR или последовательностью неудачного внутреннего экстремума и обновления встречной точки.")
+float breakATR = input.float(0.20, "Закрытие за уровнем (ATR)", minval=0, maxval=2, step=0.05, group=gs)
+bool showEqual = input.bool(false, "Показывать EQH / EQL", group=gs)
+bool showSeed = input.bool(true, "Показывать начальные H / L", group=gs)
+bool showSwingBreaks = input.bool(true, "Показывать BOS / CHoCH Swing", group=gs)
+bool showInnerBreaks = input.bool(true, "Показывать mBOS / mCHoCH", group=gs)
+bool showInit = input.bool(false, "Показывать первый пробой (INIT)", group=gs)
+
+string gv = "Оформление"
+color bull = input.color(color.rgb(35, 109, 57), "Бычьи Swing", group=gv)
+color bear = input.color(color.rgb(169, 51, 51), "Медвежьи Swing", group=gv)
+color blue = input.color(color.rgb(52, 98, 152), "Internal", group=gv)
+float swingGap = input.float(0.55, "Отступ Swing (ATR)", minval=0.1, step=0.05, group=gv)
+float innerGap = input.float(0.22, "Отступ Internal (ATR)", minval=0.05, step=0.05, group=gv)
+int swingLimit = input.int(70, "История Swing", minval=10, maxval=85, group=gv)
+int innerLimit = input.int(85, "История Internal", minval=10, maxval=105, group=gv)
+int swingBreakLimit = input.int(40, "История внешних пробоев", minval=5, maxval=50, group=gv)
+int innerBreakLimit = input.int(45, "История внутренних пробоев", minval=5, maxval=60, group=gv)
+bool showPanel = input.bool(false, "Диагностическая панель", group=gv)
+bool showProtection = input.bool(false, "Текущая защита (линия)", group=gv)
+bool showTargets = input.bool(false, "Текущая цель (линия)", group=gv)
+
+type Pivot
+    int idx
+    int stamp
+    float price
+    float vol
+    int side
+
+var array<label> sl = array.new<label>()
+var array<label> il = array.new<label>()
+var array<line> sb = array.new<line>()
+var array<line> ib = array.new<line>()
+var array<label> sbl = array.new<label>()
+var array<label> ibl = array.new<label>()
+
+tagOf(Pivot p, Pivot old) =>
+    string t = p.side == 1 ? "H" : "L"
+    if not na(old)
+        float diff = p.price - old.price
+        t := math.abs(diff) < syminfo.mintick * 0.5 ? (p.side == 1 ? "EQH" : "EQL") : p.side == 1 ? (diff > 0 ? "HH" : "LH") : (diff > 0 ? "HL" : "LL")
+    t
+
+pointColor(string t, int side, bool external) =>
+    external ? (t == "HH" or t == "HL" ? bull : t == "LH" or t == "LL" ? bear : side == 1 ? bull : bear) : blue
+
+drawMark(Pivot p, string tag, bool external, string reason) =>
+    bool visible = (external ? showSwing : showInner) and (showSeed or (tag != "H" and tag != "L")) and (showEqual or (tag != "EQH" and tag != "EQL"))
+    if visible
+        color ink = pointColor(tag, p.side, external)
+        float gap = external ? math.max(swingGap, innerGap + 0.25) : innerGap
+        float off = math.max(p.vol * gap, syminfo.mintick * 4)
+        string tip = (external ? "Swing " : "Internal ") + tag + "\nЦена: " + str.tostring(p.price, format.mintick) + "\nИзвестен через " + str.tostring(bar_index - p.idx) + " св.\n" + reason
+        label txt = label.new(p.stamp, p.price + p.side * off, tag, xloc=xloc.bar_time, yloc=yloc.price, style=label.style_none, textcolor=ink, size=external ? size.normal : size.small, tooltip=tip)
+        array<label> labels = external ? sl : il
+        array.push(labels, txt)
+        int lim = external ? swingLimit : innerLimit
+        while array.size(labels) > lim
+            label.delete(array.shift(labels))
+    0
+
+drawBreak(Pivot p, int d, string tag, bool external, int stamp, float vol, float eventClose) =>
+    bool visible = (external ? showSwing and showSwingBreaks : showInner and showInnerBreaks) and (tag != "INIT" or showInit)
+    if visible
+        color ink = external ? (d == 1 ? bull : bear) : blue
+        string caption = external ? tag : tag == "BOS" ? "mBOS" : tag == "CHoCH" ? "mCHoCH" : "mINIT"
+        line ln = line.new(p.stamp, p.price, stamp, p.price, xloc=xloc.bar_time, extend=extend.none, color=ink, style=line.style_dotted, width=1)
+        int mid = p.stamp + int((stamp - p.stamp) / 2)
+        float off = math.max(vol * (external ? 0.20 : 0.11), syminfo.mintick * 2)
+        string tip = caption + "\nУровень: " + str.tostring(p.price, format.mintick) + "\nЗакрытие: " + str.tostring(eventClose, format.mintick) + "\nЛиния до свечи обнаружения в хронологической модели; уровень мог быть подтверждён поздно."
+        label lb = label.new(mid, p.price + d * off, caption, xloc=xloc.bar_time, yloc=yloc.price, style=label.style_none, textcolor=ink, size=size.small, tooltip=tip)
+        array<line> lines = external ? sb : ib
+        array<label> labels = external ? sbl : ibl
+        array.push(lines, ln)
+        array.push(labels, lb)
+        int lim = external ? swingBreakLimit : innerBreakLimit
+        if array.size(lines) > lim
+            line.delete(array.shift(lines))
+            label.delete(array.shift(labels))
+    0
+
+// Same confirmed pivot stream; external points are a strict subset
+// of completed internal turns. A direction-neutral selector avoids locking
+// geometric structure behind an old protected level.
+type Turns
+    Pivot candidate = na
+    Pivot opposite = na
+    bool failed = false
+    Pivot hi = na
+    Pivot lo = na
+    array<Pivot> history = na
+
+method ingest(Turns s, Pivot p, bool external) =>
+    Pivot result = na
+    if not na(p)
+        if na(s.candidate)
+            s.candidate := p
+        else
+            int d = s.candidate.side
+            if p.side == d
+                if d * (p.price - s.candidate.price) >= 0
+                    s.candidate := p
+                    s.opposite := na
+                    s.failed := false
+                else if not na(s.opposite) and p.idx > s.opposite.idx
+                    s.failed := true
+            else
+                float distance = d * (s.candidate.price - p.price)
+                if distance >= syminfo.mintick
+                    // A failed same-side turn and a new opposing extreme
+                    // is a geometric correction pattern, NOT a close-based BOS.
+                    bool structural = s.failed and not na(s.opposite) and d * (s.opposite.price - p.price) >= syminfo.mintick
+                    bool simple = useSimple and distance >= math.max(s.candidate.vol * simpleATR, syminfo.mintick)
+                    if not external or structural or simple
+                        result := s.candidate
+                        s.candidate := p
+                        s.opposite := na
+                        s.failed := false
+                    else if na(s.opposite) or d * (p.price - s.opposite.price) <= 0
+                        s.opposite := p
+    if not na(result)
+        Pivot previous = result.side == 1 ? s.hi : s.lo
+        string tag = tagOf(result, previous)
+        drawMark(result, tag, external, external ? "Подтверждён внутренним встречным движением" : "Подтверждён противоположным пятисвечным экстремумом")
+        if result.side == 1
+            s.hi := result
+        else
+            s.lo := result
+        array.push(s.history, result)
+        if array.size(s.history) > 1600
+            array.shift(s.history)
+    result
+
+// Break state only references confirmed points from the same structural tier.
+// Targets are not silently replaced by lower highs or higher lows.
+// A break consumes the current target. Future cycles need a new pivot.
+type BreakState
+    int bias = 0
+    Pivot target = na
+    Pivot protection = na
+    int lastEvent = -1
+
+method accept(BreakState b, Pivot p) =>
+    if not na(p) and b.bias != 0 and p.idx >= b.lastEvent
+        if p.side == b.bias and na(b.target)
+            b.target := p
+        if p.side == -b.bias and na(b.protection)
+            b.protection := p
+    0
+
+qualifies(Pivot p, int d, float c, float margin) =>
+    bool ok = false
+    if not na(p)
+        float depth = d * (c - p.price)
+        ok := depth > 0 and depth >= margin
+    ok
+
+originFor(Turns s, Pivot broken, int d, int e) =>
+    Pivot best = na
+    int n = array.size(s.history)
+    if n > 0
+        for j = n - 1 to 0
+            Pivot p = array.get(s.history, j)
+            if p.idx <= broken.idx
+                break
+            if p.idx < e and p.side == -d and d * (broken.price - p.price) > 0
+                if na(best) or d * (p.price - best.price) < 0
+                    best := p
+    best
+
+method step(BreakState b, Turns s, bool external, int e, int stamp, float c, float margin, float vol) =>
+    int event = 0
+    Pivot upper = b.bias == 1 ? b.target : b.bias == -1 ? b.protection : s.hi
+    Pivot lower = b.bias == -1 ? b.target : b.bias == 1 ? b.protection : s.lo
+    bool initialized = b.bias != 0 or not na(upper) and not na(lower) and upper.price > lower.price
+    if initialized
+        bool up = qualifies(upper, 1, c, margin)
+        bool dn = qualifies(lower, -1, c, margin)
+        if up != dn
+            int d = up ? 1 : -1
+            Pivot broken = up ? upper : lower
+            string kind = b.bias == 0 ? "INIT" : b.bias == d ? "BOS" : "CHoCH"
+            Pivot origin = originFor(s, broken, d, e)
+            // Initial or reversal fallback only: latest confirmed opposite
+            // turn, never an unlabeled candle or a future pivot.
+            if na(origin) and b.bias != d
+                Pivot seed = d == 1 ? s.lo : s.hi
+                if not na(seed) and seed.idx < e and d * (broken.price - seed.price) > 0
+                    origin := seed
+            if not na(origin) or b.bias != d
+                b.protection := origin
+            b.bias := d
+            b.target := na
+            b.lastEvent := e
+            drawBreak(broken, d, kind, external, stamp, vol, c)
+            event := d
+    event
+
+var Turns inner = Turns.new()
+var Turns swing = Turns.new()
+var BreakState innerBreak = BreakState.new()
+var BreakState swingBreak = BreakState.new()
+if barstate.isfirst
+    inner.history := array.new<Pivot>()
+    swing.history := array.new<Pivot>()
+
+float atr = ta.atr(14)
+if barstate.isconfirmed and bar_index >= 4
+    int e = bar_index - 2
+    int stamp = time[2]
+    float h = high[2]
+    float l = low[2]
+    float c = close[2]
+    float v = math.max(nz(atr[2], h - l), syminfo.mintick)
+    float margin = math.max(nz(atr[3], v), syminfo.mintick) * breakATR
+    bool ph = h >= high[3] and h >= high[4] and h > high[1] and h > high
+    bool pl = l <= low[3] and l <= low[4] and l < low[1] and l < low
+    Pivot p = na
+    if ph != pl
+        p := Pivot.new(e, stamp, ph ? h : l, v, ph ? 1 : -1)
+    Pivot ip = inner.ingest(p, false)
+    Pivot sp = swing.ingest(ip, true)
+    innerBreak.accept(ip)
+    swingBreak.accept(sp)
+    innerBreak.step(inner, false, e, stamp, c, margin, v)
+    swingBreak.step(swing, true, e, stamp, c, margin, v)
+
+priceOf(Pivot p) =>
+    na(p) ? na : p.price
+
+plot(showSwing and showProtection ? priceOf(swingBreak.protection) : na, "Защита Swing", color=color.orange, style=plot.style_stepline)
+plot(showInner and showProtection ? priceOf(innerBreak.protection) : na, "Защита Internal", color=color.new(color.orange, 60), style=plot.style_stepline)
+plot(showSwing and showTargets ? priceOf(swingBreak.target) : na, "Цель Swing", color=bull, style=plot.style_stepline)
+plot(showInner and showTargets ? priceOf(innerBreak.target) : na, "Цель Internal", color=blue, style=plot.style_stepline)
+
+dirText(int d) =>
+    d == 1 ? "Бычья" : d == -1 ? "Медвежья" : "Не определена"
+var table panel = table.new(position.top_right, 2, 5, bgcolor=color.white, frame_color=color.gray, frame_width=1)
+if barstate.islast
+    if showPanel
+        string k = swingBreak.bias == 0 or innerBreak.bias == 0 ? "—" : swingBreak.bias == innerBreak.bias ? "Minor" : "Sub"
+        table.cell(panel, 0, 0, "SMC TT 0.8", text_color=color.black)
+        table.cell(panel, 1, 0, timeframe.period, text_color=color.black)
+        table.cell(panel, 0, 1, "Swing", text_color=color.black)
+        table.cell(panel, 1, 1, dirText(swingBreak.bias), text_color=color.black)
+        table.cell(panel, 0, 2, "Internal / " + k, text_color=color.black)
+        table.cell(panel, 1, 2, dirText(innerBreak.bias), text_color=color.black)
+        table.cell(panel, 0, 3, "Защита Swing", text_color=color.black)
+        table.cell(panel, 1, 3, str.tostring(priceOf(swingBreak.protection), format.mintick), text_color=color.black)
+        table.cell(panel, 0, 4, "Цель Swing", text_color=color.black)
+        table.cell(panel, 1, 4, str.tostring(priceOf(swingBreak.target), format.mintick), text_color=color.black)
+    else
+        table.clear(panel, 0, 0, 1, 4)
+
+
+// ─────────────────────────────────────────────────────────────
+// Independent H1 FVG / OB module. No dependency on Turns, Pivot,
+// BreakState or the geometric structure engine above.
+// Liquidity proxy: prior N closed H1 highs/lows, not SMC swing classification.
+// OB: sweep -> absorption -> a same-direction M5 FVG inside the OB.
+// ─────────────────────────────────────────────────────────────
+string gz = "FVG / OB — H1"
+bool zFVG = input.bool(true, "Показывать FVG 1H", group=gz)
+bool zOB = input.bool(true, "Показывать OB 1H", group=gz)
+int zLookback = input.int(5, "Ликвидность: предыдущие H1 свечи", minval=2, maxval=48, group=gz)
+int zWait = input.int(3, "Максимум H1 свечей до поглощения", minval=1, maxval=12, group=gz)
+string zSweepMode = input.string("Любое", "Снятие уровня", options=["Любое", "Тенью с возвратом", "Закрытием за уровнем"], group=gz)
+bool zHalf = input.bool(true, "M5 FVG целиком в ближней половине OB", group=gz, tooltip="Если выключено, M5 FVG всё равно должен целиком находиться внутри OB.")
+bool zFvgDelete = input.bool(true, "Удалять полностью заполненный FVG", group=gz)
+bool zObDelete = input.bool(true, "Удалять OB при пробое дальней границы тенью", group=gz)
+int zLimit = input.int(30, "Максимум активных зон каждого типа", minval=1, maxval=100, group=gz)
+int zExtend = input.int(5, "Продление вправо (свечи графика)", minval=1, maxval=50, group=gz)
+color zBull = input.color(color.rgb(44, 153, 99), "Бычьи зоны", group=gz)
+color zBear = input.color(color.rgb(211, 76, 80), "Медвежьи зоны", group=gz)
+int zTransparency = input.int(86, "Прозрачность FVG", minval=0, maxval=100, group=gz)
+int zObTransparency = input.int(78, "Прозрачность OB", minval=0, maxval=100, group=gz)
+
+type ZMicro
+    int t
+    int tc
+    int middle
+    float h
+    float l
+    float upBottom
+    float downTop
+
+type ZCandidate
+    int started = na
+    int age = 0
+    float entry = na
+    float extreme = na
+    float swept = na
+
+type ZArea
+    box id
+    int d
+    int born
+    float top
+    float bottom
+
+var array<ZMicro> zMicro = array.new<ZMicro>()
+var array<ZArea> zFvgs = array.new<ZArea>()
+var array<ZArea> zObs = array.new<ZArea>()
+var ZCandidate zLong = ZCandidate.new()
+var ZCandidate zShort = ZCandidate.new()
+var int zLastMicro = na
+var int zLastHour = na
+
+zPushMicro(int t, int tc, int middle, float h, float l, float upBottom, float downTop, int lastT) =>
+    int out = lastT
+    if not na(t) and (na(lastT) or t > lastT)
+        array.push(zMicro, ZMicro.new(t, tc, middle, h, l, upBottom, downTop))
+        if array.size(zMicro) > 400
+            array.shift(zMicro)
+        out := t
+    out
+
+// A valid lower-timeframe gap is entirely inside the OB and, optionally,
+// its proximal half. The middle FVG candle must start no earlier than
+// the close of the M5 candle containing the manipulation extreme.
+zMicroConfirm(int d, int startT, int endT, float extreme, float top, float bottom) =>
+    bool found = false
+    int extremeEnd = na
+    int n = array.size(zMicro)
+    float eps = syminfo.mintick * 0.5
+    if n > 0
+        for j = n - 1 to 0
+            ZMicro m = array.get(zMicro, j)
+            if m.t < startT
+                break
+            if m.tc <= endT and math.abs((d == 1 ? m.l : m.h) - extreme) < eps
+                extremeEnd := m.tc
+                break
+        if not na(extremeEnd)
+            float mid = (top + bottom) / 2
+            float minAllowed = d == 1 and zHalf ? mid : bottom
+            float maxAllowed = d == -1 and zHalf ? mid : top
+            for j = n - 1 to 0
+                ZMicro m = array.get(zMicro, j)
+                if m.t < startT
+                    break
+                if m.tc <= endT and not na(m.middle) and m.middle >= extremeEnd
+                    float ft = d == 1 ? m.l : m.downTop
+                    float fb = d == 1 ? m.upBottom : m.h
+                    if not na(ft) and not na(fb) and ft > fb and ft <= maxAllowed + eps and fb >= minAllowed - eps
+                        found := true
+                        break
+    found
+
+zAddArea(array<ZArea> dest, int d, int leftT, int bornT, float top, float bottom, bool ob, int rightT) =>
+    if not na(leftT) and not na(top) and not na(bottom) and top > bottom
+        color ink = d == 1 ? zBull : zBear
+        string txt = ob ? "OB 1H" : "FVG 1H"
+        box bx = box.new(left=leftT, top=top, right=math.max(bornT, rightT), bottom=bottom, xloc=xloc.bar_time, border_color=color.new(ink, 35), border_width=1, bgcolor=color.new(ink, ob ? zObTransparency : zTransparency), text=txt, text_color=ink, text_size=size.small, text_halign=text.align_right, text_valign=text.align_center)
+        array.push(dest, ZArea.new(bx, d, bornT, top, bottom))
+        if array.size(dest) > zLimit
+            ZArea oldest = array.shift(dest)
+            box.delete(oldest.id)
+    0
+
+method zReset(ZCandidate a) =>
+    a.started := na
+    a.age := 0
+    a.entry := na
+    a.extreme := na
+    a.swept := na
+    0
+
+method zHour(ZCandidate a, int d, int t, int tc, float o, float h, float l, float c, float refLevel, int rightT) =>
+    float rawExtreme = d == 1 ? l : h
+    bool crossed = not na(refLevel) and d * (refLevel - rawExtreme) >= syminfo.mintick
+    bool reclaimed = not na(refLevel) and d * (c - refLevel) > 0
+    bool outsideClose = not na(refLevel) and d * (refLevel - c) > 0
+    bool sweep = crossed and (zSweepMode == "Любое" or zSweepMode == "Тенью с возвратом" and reclaimed or zSweepMode == "Закрытием за уровнем" and outsideClose)
+    if not na(a.started)
+        a.age += 1
+        if a.age > zWait
+            a.zReset()
+    // Start at the actual liquidity-taking candle, not an arbitrary
+    // last opposite candle. Keep its opening price as the proximal edge.
+    if na(a.started) and sweep
+        a.started := t
+        a.age := 0
+        a.entry := o
+        a.extreme := rawExtreme
+        a.swept := refLevel
+    if not na(a.started)
+        // The entire manipulation range includes wicks of absorption candles.
+        if d * (rawExtreme - a.extreme) < 0
+            a.extreme := rawExtreme
+        bool absorbed = d * (c - a.entry) > 0 and d * (c - a.swept) > 0 and d * (c - o) > 0
+        if absorbed
+            float top = d == 1 ? a.entry : a.extreme
+            float bottom = d == 1 ? a.extreme : a.entry
+            bool valid = top > bottom and zMicroConfirm(d, a.started, tc, a.extreme, top, bottom)
+            if valid and zOB
+                zAddArea(zObs, d, a.started, tc, top, bottom, true, rightT)
+            // First full absorption decides this candidate; no unrelated later gap.
+            a.zReset()
+    0
+
+zMaintain(array<ZArea> dest, bool ob, int rightT, int barT, float h, float l) =>
+    int n = array.size(dest)
+    if n > 0
+        for j = n - 1 to 0
+            ZArea a = array.get(dest, j)
+            // Only candles beginning at/after confirmation may mitigate it.
+            bool filled = a.d == 1 ? l <= a.bottom : h >= a.top
+            bool invalid = a.d == 1 ? l < a.bottom : h > a.top
+            bool kill = barT >= a.born and (ob ? zObDelete and invalid : zFvgDelete and filled)
+            if kill
+                box.delete(a.id)
+                array.remove(dest, j)
+            else
+                box.set_right(a.id, math.max(a.born, rightT))
+    0
+
+// Supported chart intervals align with both the H1 boundary and M5 data.
+// A higher chart is deliberately not supported rather than silently dropping
+// intrabar H1 events. The old structure module still runs there.
+int zSec = timeframe.in_seconds()
+bool zSupported = timeframe.isintraday and zSec >= 60 and zSec <= 3600 and 3600 % zSec == 0 and (zSec % 300 == 0 or 300 % zSec == 0)
+int zRight = time_close + zSec * 1000 * zExtend
+
+// Confirmed HTF data: offset all expressions by one with lookahead_on.
+[zhT, zhTC, zhO, zhH, zhL, zhC, zhOldT, zhOldH, zhOldL, zhRefH, zhRefL] = request.security(syminfo.tickerid, "60", [time[1], time_close[1], open[1], high[1], low[1], close[1], time[3], high[3], low[3], ta.highest(high[2], zLookback), ta.lowest(low[2], zLookback)], lookahead=barmerge.lookahead_on)
+float zLocalRefH = ta.highest(high[1], zLookback)
+float zLocalRefL = ta.lowest(low[1], zLookback)
+
+[zmT, zmTC, zmMid, zmH, zmL, zmUp, zmDown] = request.security(syminfo.tickerid, "5", [time[1], time_close[1], time[2], high[1], low[1], high[3], low[3]], lookahead=barmerge.lookahead_on)
+
+if barstate.isconfirmed and zSupported and (zFVG or zOB)
+    if zOB
+        if zSec > 300
+            [at, ac, am, ah, al, au, ad] = request.security_lower_tf(syminfo.tickerid, "5", [time, time_close, time[1], high, low, high[2], low[2]])
+            if array.size(at) > 0
+                for j = 0 to array.size(at) - 1
+                    zLastMicro := zPushMicro(array.get(at, j), array.get(ac, j), array.get(am, j), array.get(ah, j), array.get(al, j), array.get(au, j), array.get(ad, j), zLastMicro)
+        else if zSec == 300
+            zLastMicro := zPushMicro(time, time_close, time[1], high, low, high[2], low[2], zLastMicro)
+        else
+            zLastMicro := zPushMicro(zmT, zmTC, zmMid, zmH, zmL, zmUp, zmDown, zLastMicro)
+
+    // On H1 itself use this just-closed candle; on lower charts use the last
+    // confirmed H1 candle, detected once by its opening timestamp.
+    int ht = zSec == 3600 ? time : zhT
+    int htc = zSec == 3600 ? time_close : zhTC
+    float ho = zSec == 3600 ? open : zhO
+    float hh = zSec == 3600 ? high : zhH
+    float hl = zSec == 3600 ? low : zhL
+    float hc = zSec == 3600 ? close : zhC
+    int oldT = zSec == 3600 ? time[2] : zhOldT
+    float oldH = zSec == 3600 ? high[2] : zhOldH
+    float oldL = zSec == 3600 ? low[2] : zhOldL
+    float refH = zSec == 3600 ? zLocalRefH : zhRefH
+    float refL = zSec == 3600 ? zLocalRefL : zhRefL
+    if not na(ht) and (na(zLastHour) or ht > zLastHour)
+        if zFVG and not na(oldT)
+            if hl > oldH
+                zAddArea(zFvgs, 1, oldT, htc, hl, oldH, false, zRight)
+            if hh < oldL
+                zAddArea(zFvgs, -1, oldT, htc, oldL, hh, false, zRight)
+        if zOB
+            zLong.zHour(1, ht, htc, ho, hh, hl, hc, refL, zRight)
+            zShort.zHour(-1, ht, htc, ho, hh, hl, hc, refH, zRight)
+        zLastHour := ht
+    zMaintain(zFvgs, false, zRight, time, high, low)
+    zMaintain(zObs, true, zRight, time, high, low)
