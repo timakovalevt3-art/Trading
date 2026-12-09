@@ -1,0 +1,298 @@
+//@version=6
+indicator("SMC TT 0.2 — Structure Engine", shorttitle="SMC TT 0.2", overlay=true, max_labels_count=500, behind_chart=false)
+
+// Experimental state machine: seed -> impulse -> correction -> impulse.
+// Events are processed chronologically, two closed candles late, so that
+// pivot and breakout information have the same historical availability.
+string g1 = "Структура"
+bool showSwing = input.bool(true, "Показывать Swing", group=g1)
+bool showInternal = input.bool(true, "Показывать Internal", group=g1)
+float breakATR = input.float(0.20, "Закрытие за уровнем (ATR)", minval=0, step=0.05, group=g1)
+float correctionPart = input.float(25.0, "Минимум коррекции (% внешнего импульса)", minval=0, maxval=100, step=5, group=g1) / 100.0
+float correctionATR = input.float(1.0, "Минимум коррекции (ATR)", minval=0, step=0.25, group=g1)
+bool structuralCorrection = input.bool(true, "Или подтверждённый встречный Internal", group=g1, tooltip="После вершины импульса: локальный минимум, понижающийся максимум и закрытие ниже локального минимума. Для нисходящего движения зеркально.")
+bool showEqual = input.bool(false, "Показывать EQH / EQL", group=g1)
+bool showSeed = input.bool(false, "Показывать начальные H / L", group=g1)
+
+string g2 = "Оформление"
+float swingGap = input.float(0.55, "Отступ Swing (ATR)", minval=0.05, step=0.05, group=g2)
+float internalGap = input.float(0.22, "Отступ Internal (ATR)", minval=0.05, step=0.05, group=g2)
+color swingColor = input.color(color.black, "Цвет Swing", group=g2)
+int swingLimit = input.int(140, "Лимит меток Swing", minval=10, maxval=180, group=g2)
+int innerLimit = input.int(260, "Лимит меток Internal", minval=10, maxval=300, group=g2)
+bool showPanel = input.bool(false, "Диагностика: фаза и направление", group=g2)
+
+type Point
+    int idx
+    int stamp
+    float price
+    float vol
+
+var array<label> swingLabels = array.new<label>()
+var array<label> innerLabels = array.new<label>()
+var array<int> innerKeys = array.new<int>()
+var array<int> externalKeys = array.new<int>()
+
+pointKey(Point p, int side) =>
+    p.idx * 2 + (side == 1 ? 1 : 0)
+
+pointTag(Point p, Point old, int side) =>
+    string tag = side == 1 ? "H" : "L"
+    if not na(old)
+        float diff = p.price - old.price
+        tag := math.abs(diff) < syminfo.mintick * 0.5 ? (side == 1 ? "EQH" : "EQL") : side == 1 ? (diff > 0 ? "HH" : "LH") : (diff > 0 ? "HL" : "LL")
+    tag
+
+visibleTag(string tag) =>
+    (showEqual or (tag != "EQH" and tag != "EQL")) and (showSeed or (tag != "H" and tag != "L"))
+
+drawPoint(Point p, int side, string tag, bool external, string reason) =>
+    int key = pointKey(p, side)
+    if external
+        // Promotion removes only the duplicate INTERNAL drawing, not a confirmed
+        // swing. The internal event remains in the pivot history/state.
+        int found = array.indexof(innerKeys, key)
+        if found >= 0
+            label.delete(array.remove(innerLabels, found))
+            array.remove(innerKeys, found)
+        array.push(externalKeys, key)
+        if array.size(externalKeys) > 2000
+            array.shift(externalKeys)
+    bool visible = (external ? showSwing : showInternal and not array.includes(externalKeys, key)) and visibleTag(tag)
+    if visible
+        float offset = math.max(p.vol * (external ? swingGap : internalGap), syminfo.mintick * 3)
+        float y = p.price + side * offset
+        string tip = (external ? "Swing " : "Internal ") + tag + "\nЦена: " + str.tostring(p.price, format.mintick) + "\nПодтверждён через " + str.tostring(bar_index - p.idx) + " св.\n" + reason
+        label id = label.new(p.stamp, y, tag, xloc=xloc.bar_time, yloc=yloc.price, color=external ? color.new(color.black, 100) : color.black, style=external ? label.style_none : label.style_label_center, textcolor=external ? swingColor : color.white, size=external ? size.normal : size.tiny, tooltip=tip, text_formatting=text.format_bold)
+        if external
+            array.push(swingLabels, id)
+            if array.size(swingLabels) > swingLimit
+                label.delete(array.shift(swingLabels))
+        else
+            array.push(innerLabels, id)
+            array.push(innerKeys, key)
+            if array.size(innerLabels) > innerLimit
+                label.delete(array.shift(innerLabels))
+                array.shift(innerKeys)
+    0
+
+type SwingState
+    Point hi = na
+    Point lo = na
+    Point origin = na
+    Point peak = na
+    Point bestPeak = na
+    Point boundary = na
+    Point firstOpp = na
+    Point bestOpp = na
+    float run = na
+    bool failed = false
+    int dir = 0
+    int phase = 0
+    int lastSide = 0
+
+method emitSwing(SwingState s, Point p, int side, string reason) =>
+    if not na(p) and s.lastSide != side
+        Point prev = side == 1 ? s.hi : s.lo
+        string tag = not na(prev) and p.idx == prev.idx ? (side == 1 ? "H" : "L") : pointTag(p, prev, side)
+        drawPoint(p, side, tag, true, reason)
+        if side == 1
+            s.hi := p
+        else
+            s.lo := p
+        s.lastSide := side
+    0
+
+method beginLeg(SwingState s, int direction, Point origin, float raw, Point eventPeak) =>
+    s.dir := direction
+    s.phase := 1
+    s.origin := origin
+    s.boundary := na
+    s.run := raw
+    s.peak := eventPeak
+    s.bestPeak := eventPeak
+    s.firstOpp := na
+    s.bestOpp := na
+    s.failed := false
+    0
+
+method stepSwing(SwingState s, int e, float eh, float el, float ec, float threshold, Point ph, Point pl) =>
+    int d = s.dir
+    Point same = d == 1 ? ph : pl
+    Point opp = d == 1 ? pl : ph
+    float raw = d == 1 ? eh : -el
+    float closeSigned = d * ec
+    float protectedSigned = d * s.origin.price
+    bool reverse = closeSigned < protectedSigned and protectedSigned - closeSigned >= threshold
+
+    if s.phase == 1
+        // If the protected origin breaks before a normal correction is established,
+        // lock the best already known opposite endpoint first. No same-bar OHLC ordering.
+        if reverse and not na(s.bestPeak)
+            Point turn = s.bestPeak
+            s.emitSwing(turn, d, "Импульс завершён пробоем защищённого экстремума")
+            s.beginLeg(-d, turn, d == 1 ? -el : eh, opp)
+        else
+            if raw > s.run
+                s.run := raw
+                s.peak := na
+                s.firstOpp := na
+                s.bestOpp := na
+                s.failed := false
+            if not na(same) and same.idx > s.origin.idx
+                if na(s.bestPeak) or d * same.price >= d * s.bestPeak.price
+                    s.bestPeak := same
+                if d * same.price >= s.run
+                    s.peak := same
+                    s.firstOpp := na
+                    s.bestOpp := na
+                    s.failed := false
+                else if not na(s.peak) and not na(s.firstOpp) and same.idx > s.firstOpp.idx and d * same.price < d * s.peak.price
+                    s.failed := true
+            if not na(s.peak) and not na(opp) and opp.idx > s.peak.idx
+                if na(s.firstOpp)
+                    s.firstOpp := opp
+                if na(s.bestOpp) or d * opp.price <= d * s.bestOpp.price
+                    s.bestOpp := opp
+            if not na(s.peak) and not na(s.bestOpp)
+                float length = d * (s.peak.price - s.origin.price)
+                float pullback = d * (s.peak.price - s.bestOpp.price)
+                float minimum = math.max(length * correctionPart, s.peak.vol * correctionATR)
+                bool depthOK = length > 0 and pullback >= minimum
+                bool localBreak = structuralCorrection and s.failed and closeSigned < d * s.firstOpp.price and d * s.firstOpp.price - closeSigned >= threshold
+                if depthOK or localBreak
+                    s.emitSwing(s.peak, d, depthOK ? "Импульс завершён значимой коррекцией" : "Импульс завершён встречной внутренней структурой")
+                    s.boundary := s.peak
+                    s.phase := 2
+    else if s.phase == 2
+        float boundarySigned = d * s.boundary.price
+        bool continuation = closeSigned > boundarySigned and closeSigned - boundarySigned >= threshold
+        if reverse
+            Point turn = s.boundary
+            s.beginLeg(-d, turn, d == 1 ? -el : eh, opp)
+        else if continuation and not na(s.bestOpp) and s.bestOpp.idx < e
+            Point turn = s.bestOpp
+            s.emitSwing(turn, -d, "Экстремум коррекции подтверждён внешним пробоем")
+            s.beginLeg(d, turn, raw, same)
+        else if not na(opp) and opp.idx > s.boundary.idx
+            if na(s.bestOpp) or d * opp.price <= d * s.bestOpp.price
+                s.bestOpp := opp
+    0
+
+type InnerState
+    Point hi = na
+    Point lo = na
+    Point candidate = na
+    int side = 0
+    string highTag = ""
+    string lowTag = ""
+
+method commitInner(InnerState s, SwingState external) =>
+    if s.side != 0 and not na(s.candidate)
+        Point p = s.candidate
+        string tag = pointTag(p, s.side == 1 ? s.hi : s.lo, s.side)
+        if s.side == 1
+            s.hi := p
+            s.highTag := tag
+        else
+            s.lo := p
+            s.lowTag := tag
+        bool within = false
+        if external.phase != 0
+            float endPrice = external.phase == 1 ? external.dir * external.run : external.boundary.price
+            float top = math.max(external.origin.price, endPrice)
+            float bottom = math.min(external.origin.price, endPrice)
+            within := p.price > bottom and p.price < top
+        if within
+            drawPoint(p, s.side, tag, false, "Подтверждён чередованием пятисвечных экстремумов")
+    0
+
+method ingestInner(InnerState s, SwingState external, Point p, int side) =>
+    if s.side == 0
+        s.candidate := p
+        s.side := side
+    else if s.side == side
+        if side * p.price >= side * s.candidate.price
+            s.candidate := p
+    else
+        s.commitInner(external)
+        s.candidate := p
+        s.side := side
+    0
+
+var SwingState swing = SwingState.new()
+var InnerState inside = InnerState.new()
+var Point seedH = na
+var Point seedL = na
+var Point seedAfterH = na
+var Point seedAfterL = na
+
+float atr = ta.atr(14)
+if barstate.isconfirmed and bar_index >= 4
+    int e = bar_index - 2
+    float eh = high[2]
+    float el = low[2]
+    float ec = close[2]
+    float ev = math.max(nz(atr[2], eh - el), syminfo.mintick)
+    float threshold = math.max(nz(atr[3], ev), syminfo.mintick) * breakATR
+    // Equal adjacent extrema: choose the final candle of the plateau.
+    bool isPH = eh >= high[3] and eh >= high[4] and eh > high[1] and eh > high
+    bool isPL = el <= low[3] and el <= low[4] and el < low[1] and el < low
+    // Outside pivot: we cannot know high/low ordering from OHLC; skip both.
+    Point ph = isPH and not isPL ? Point.new(e, time[2], eh, ev) : na
+    Point pl = isPL and not isPH ? Point.new(e, time[2], el, ev) : na
+
+    if swing.phase == 0
+        if na(seedH) or na(seedL)
+            if not na(ph) and (na(seedH) or na(seedL) and ph.price >= seedH.price)
+                seedH := ph
+            if not na(pl) and (na(seedL) or na(seedH) and pl.price <= seedL.price)
+                seedL := pl
+            if not na(seedH) and not na(seedL)
+                if seedH.price <= seedL.price
+                    seedH := ph
+                    seedL := pl
+                else
+                    seedAfterH := seedL.idx > seedH.idx ? seedL : na
+                    seedAfterL := seedH.idx > seedL.idx ? seedH : na
+        else
+            bool up = ec > seedH.price and ec - seedH.price >= threshold
+            bool down = ec < seedL.price and seedL.price - ec >= threshold
+            if up or down
+                int d = up ? 1 : -1
+                Point start = up ? (na(seedAfterH) ? seedL : seedAfterH) : (na(seedAfterL) ? seedH : seedAfterL)
+                swing.hi := seedH
+                swing.lo := seedL
+                swing.emitSwing(start, -d, "Начальная защищённая граница")
+                swing.beginLeg(d, start, up ? eh : -el, up ? ph : pl)
+            else
+                if not na(pl) and pl.idx > seedH.idx and (na(seedAfterH) or pl.price <= seedAfterH.price)
+                    seedAfterH := pl
+                if not na(ph) and ph.idx > seedL.idx and (na(seedAfterL) or ph.price >= seedAfterL.price)
+                    seedAfterL := ph
+    else
+        swing.stepSwing(e, eh, el, ec, threshold, ph, pl)
+
+    if not na(ph)
+        inside.ingestInner(swing, ph, 1)
+    else if not na(pl)
+        inside.ingestInner(swing, pl, -1)
+
+var table panel = table.new(position.top_right, 2, 4, bgcolor=color.white, frame_color=color.gray, frame_width=1)
+dirText(int d) =>
+    d == 1 ? "Бычья" : d == -1 ? "Медвежья" : "Не определена"
+if barstate.islast
+    if showPanel
+        int innerDir = inside.highTag == "HH" and inside.lowTag == "HL" ? 1 : inside.highTag == "LH" and inside.lowTag == "LL" ? -1 : 0
+        string kind = swing.dir == 0 or innerDir == 0 ? "—" : swing.dir == innerDir ? "Minor" : "Sub"
+        string phase = swing.phase == 0 ? "Инициализация" : swing.phase == 1 ? "Импульс" : "Коррекция"
+        table.cell(panel, 0, 0, "SMC TT 0.2", text_color=color.black)
+        table.cell(panel, 1, 0, timeframe.period, text_color=color.black)
+        table.cell(panel, 0, 1, "Swing", text_color=color.black)
+        table.cell(panel, 1, 1, dirText(swing.dir), text_color=color.black)
+        table.cell(panel, 0, 2, "Internal / " + kind, text_color=color.black)
+        table.cell(panel, 1, 2, dirText(innerDir), text_color=color.black)
+        table.cell(panel, 0, 3, "Фаза", text_color=color.black)
+        table.cell(panel, 1, 3, phase, text_color=color.black)
+    else
+        table.clear(panel, 0, 0, 1, 3)
