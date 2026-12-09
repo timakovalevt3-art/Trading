@@ -1,0 +1,164 @@
+//@version=6
+indicator("SMC TT 0.3 — Structure Engine", shorttitle="SMC TT 0.3", overlay=true, max_labels_count=500, behind_chart=false)
+
+// 0.3: experimental local reversal filter; not a claim of canonical SMC.
+// Both levels share the same five-bar confirmed pivot stream.
+// Swing uses the candidate's ATR, independent of total impulse length.
+// HH/HL/LH/LL classify geometry, not a confirmed BOS/CHoCH.
+string g1 = "Структура"
+bool showSwing = input.bool(true, "Показывать Swing", group=g1)
+bool showInternal = input.bool(true, "Показывать Internal", group=g1)
+float swingATR = input.float(2.0, "Минимальное встречное движение Swing (ATR)", minval=0.25, maxval=10, step=0.25, group=g1, tooltip="От противоположного подтверждённого пятисвечного экстремума до кандидата Swing. ATR берётся на свече кандидата. Не зависит от длины предыдущего импульса.")
+bool showEqual = input.bool(false, "Показывать EQH / EQL", group=g1)
+bool showSeed = input.bool(false, "Показывать начальные H / L", group=g1)
+
+string g2 = "Оформление"
+float swingGap = input.float(0.55, "Отступ Swing (ATR)", minval=0.05, step=0.05, group=g2)
+float internalGap = input.float(0.22, "Отступ Internal (ATR)", minval=0.05, step=0.05, group=g2)
+color swingColor = input.color(color.black, "Цвет Swing", group=g2)
+int swingLimit = input.int(140, "Лимит меток Swing", minval=10, maxval=180, group=g2)
+int innerLimit = input.int(260, "Лимит меток Internal", minval=10, maxval=300, group=g2)
+bool showPanel = input.bool(false, "Диагностика структуры", group=g2)
+bool showPending = input.bool(false, "Показывать потенциальный Swing (?)", group=g2)
+
+type Point
+    int idx
+    int stamp
+    float price
+    float vol
+
+var array<label> swingLabels = array.new<label>()
+var array<label> innerLabels = array.new<label>()
+var array<int> innerKeys = array.new<int>()
+var array<int> externalKeys = array.new<int>()
+
+pointKey(Point p, int side) =>
+    p.idx * 2 + (side == 1 ? 1 : 0)
+
+pointTag(Point p, Point old, int side) =>
+    string tag = side == 1 ? "H" : "L"
+    if not na(old)
+        float diff = p.price - old.price
+        tag := math.abs(diff) < syminfo.mintick * 0.5 ? (side == 1 ? "EQH" : "EQL") : side == 1 ? (diff > 0 ? "HH" : "LH") : (diff > 0 ? "HL" : "LL")
+    tag
+
+visibleTag(string tag) =>
+    (showEqual or (tag != "EQH" and tag != "EQL")) and (showSeed or (tag != "H" and tag != "L"))
+
+drawPoint(Point p, int side, string tag, bool external, string reason) =>
+    int key = pointKey(p, side)
+    if external
+        // Promotion removes only the duplicate INTERNAL drawing, not a confirmed
+        // swing. The internal event remains in the pivot history/state.
+        int found = array.indexof(innerKeys, key)
+        if found >= 0
+            label.delete(array.remove(innerLabels, found))
+            array.remove(innerKeys, found)
+        array.push(externalKeys, key)
+        if array.size(externalKeys) > 2000
+            array.shift(externalKeys)
+    bool visible = (external ? showSwing : showInternal and not array.includes(externalKeys, key)) and visibleTag(tag)
+    if visible
+        float offset = math.max(p.vol * (external ? swingGap : internalGap), syminfo.mintick * 3)
+        float y = p.price + side * offset
+        string tip = (external ? "Swing " : "Internal ") + tag + "\nЦена: " + str.tostring(p.price, format.mintick) + "\nПодтверждён через " + str.tostring(bar_index - p.idx) + " св.\n" + reason
+        label id = label.new(p.stamp, y, tag, xloc=xloc.bar_time, yloc=yloc.price, color=external ? color.new(color.black, 100) : color.black, style=external ? label.style_none : label.style_label_center, textcolor=external ? swingColor : color.white, size=external ? size.normal : size.tiny, tooltip=tip, text_formatting=text.format_bold)
+        if external
+            array.push(swingLabels, id)
+            if array.size(swingLabels) > swingLimit
+                label.delete(array.shift(swingLabels))
+        else
+            array.push(innerLabels, id)
+            array.push(innerKeys, key)
+            if array.size(innerLabels) > innerLimit
+                label.delete(array.shift(innerLabels))
+                array.shift(innerKeys)
+    0
+
+type Structure
+    Point hi = na
+    Point lo = na
+    Point candidate = na
+    int side = 0
+    string highTag = ""
+    string lowTag = ""
+
+method commitPoint(Structure s, bool external) =>
+    if s.side != 0 and not na(s.candidate)
+        Point p = s.candidate
+        string tag = pointTag(p, s.side == 1 ? s.hi : s.lo, s.side)
+        drawPoint(p, s.side, tag, external, external ? "Подтверждён встречным пятисвечным экстремумом и локальной амплитудой ATR" : "Подтверждён противоположным пятисвечным экстремумом")
+        if s.side == 1
+            s.hi := p
+            s.highTag := tag
+        else
+            s.lo := p
+            s.lowTag := tag
+    0
+
+method ingest(Structure s, Point p, int side, bool external, float multiplier) =>
+    if s.side == 0
+        s.candidate := p
+        s.side := side
+    else if s.side == side
+        // Only a more extreme point extends an unfinished movement.
+        if side * (p.price - s.candidate.price) >= 0
+            s.candidate := p
+    else
+        float distance = s.side * (s.candidate.price - p.price)
+        float required = external ? math.max(s.candidate.vol * multiplier, syminfo.mintick) : syminfo.mintick
+        if distance >= required
+            s.commitPoint(external)
+            s.candidate := p
+            s.side := side
+    0
+
+method direction(Structure s) =>
+    s.highTag == "HH" and s.lowTag == "HL" ? 1 : s.highTag == "LH" and s.lowTag == "LL" ? -1 : 0
+
+var Structure swing = Structure.new()
+var Structure inside = Structure.new()
+float atr = ta.atr(14)
+
+if barstate.isconfirmed and bar_index >= 4
+    int e = bar_index - 2
+    float eh = high[2]
+    float el = low[2]
+    float ev = math.max(nz(atr[2], eh - el), syminfo.mintick)
+    bool isPH = eh >= high[3] and eh >= high[4] and eh > high[1] and eh > high
+    bool isPL = el <= low[3] and el <= low[4] and el < low[1] and el < low
+    // A simultaneous high/low pivot has unknown intrabar sequence. Skip it.
+    if (isPH or isPL) and not (isPH and isPL)
+        int side = isPH ? 1 : -1
+        Point p = Point.new(e, time[2], isPH ? eh : el, ev)
+        swing.ingest(p, side, true, swingATR)
+        inside.ingest(p, side, false, 0.0)
+
+var label pendingLabel = na
+var table panel = table.new(position.top_right, 2, 4, bgcolor=color.white, frame_color=color.gray, frame_width=1)
+
+dirText(int d) =>
+    d == 1 ? "HH / HL" : d == -1 ? "LH / LL" : "Переход / не определена"
+
+if barstate.islast
+    if not na(pendingLabel)
+        label.delete(pendingLabel)
+        pendingLabel := na
+    if showSwing and showPending and not na(swing.candidate)
+        Point p = swing.candidate
+        float y = p.price + swing.side * math.max(p.vol * swingGap, syminfo.mintick * 3)
+        pendingLabel := label.new(p.stamp, y, swing.side == 1 ? "H?" : "L?", xloc=xloc.bar_time, yloc=yloc.price, style=label.style_none, textcolor=color.gray, size=size.normal, tooltip="Потенциальный экстремум; может измениться до подтверждения.")
+    if showPanel
+        int sd = swing.direction()
+        int id = inside.direction()
+        string kind = sd == 0 or id == 0 ? "—" : sd == id ? "Minor" : "Sub"
+        table.cell(panel, 0, 0, "SMC TT 0.3", text_color=color.black)
+        table.cell(panel, 1, 0, timeframe.period, text_color=color.black)
+        table.cell(panel, 0, 1, "Swing", text_color=color.black)
+        table.cell(panel, 1, 1, dirText(sd), text_color=color.black)
+        table.cell(panel, 0, 2, "Internal / " + kind, text_color=color.black)
+        table.cell(panel, 1, 2, dirText(id), text_color=color.black)
+        table.cell(panel, 0, 3, "Фильтр Swing", text_color=color.black)
+        table.cell(panel, 1, 3, str.tostring(swingATR) + " ATR", text_color=color.black)
+    else
+        table.clear(panel, 0, 0, 1, 3)
