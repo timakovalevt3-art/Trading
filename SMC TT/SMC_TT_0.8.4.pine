@@ -1,0 +1,188 @@
+//@version=6
+indicator("SMC TT 0.8.4 — Order Blocks", shorttitle="SMC TT 0.8.4", overlay=true, max_boxes_count=300, behind_chart=false)
+
+// Standalone H1 Order Blocks. Three sweep-absorption patterns.
+// Independent 3/5 candle liquidity levels. Closed candles only.
+string gz = "Order Blocks — H1"
+bool zOB = input.bool(true, "Показывать OB 1H", group=gz)
+string zFractalMode = input.string("5 свечей", "Свинг ликвидности", options=["3 свечи", "5 свечей"], group=gz)
+string zSweepMode = input.string("Любое", "Снятие уровня", options=["Любое", "Тенью с возвратом", "Закрытием за уровнем"], group=gz)
+int zWait = input.int(2, "Свечей после снятия до поглощения (0 — без лимита)", minval=0, maxval=48, group=gz)
+bool zWick = input.bool(true, "OB — тень одной свечи", group=gz)
+bool zClassic = input.bool(true, "OB — поглощение следующей свечой", group=gz)
+bool zMulti = input.bool(true, "OB — поглощение несколькими свечами", group=gz)
+bool zObDelete = input.bool(true, "Удалять OB при пробое дальней границы тенью", group=gz)
+int zLimit = input.int(30, "Максимум активных OB", minval=1, maxval=100, group=gz)
+int zExtend = input.int(5, "Продление вправо (свечи графика)", minval=1, maxval=50, group=gz)
+color zBull = input.color(color.rgb(44, 153, 99), "Бычьи зоны", group=gz)
+color zBear = input.color(color.rgb(211, 76, 80), "Медвежьи зоны", group=gz)
+int zObTransparency = input.int(78, "Прозрачность OB", minval=0, maxval=100, group=gz)
+
+type ZCandidate
+    int started = na
+    int age = 0
+    float entry = na
+    float extreme = na
+    float swept = na
+
+type ZArea
+    box id
+    int d
+    int born
+    float top
+    float bottom
+
+var array<ZArea> zObs = array.new<ZArea>()
+var array<float> zHighPools = array.new<float>()
+var array<float> zLowPools = array.new<float>()
+var array<float> zRecentHigh = array.new<float>()
+var array<float> zRecentLow = array.new<float>()
+var array<ZCandidate> zLong = array.new<ZCandidate>()
+var array<ZCandidate> zShort = array.new<ZCandidate>()
+var int zLastHour = na
+
+zAddArea(array<ZArea> dest, int d, int leftT, int bornT, float top, float bottom, string kind, int rightT) =>
+    if not na(leftT) and not na(top) and not na(bottom) and top > bottom
+        color ink = d == 1 ? zBull : zBear
+        box bx = box.new(left=leftT, top=top, right=math.max(bornT, rightT), bottom=bottom, xloc=xloc.bar_time, border_color=color.new(ink, 35), border_width=1, bgcolor=color.new(ink, zObTransparency), text=kind, text_color=ink, text_size=size.small, text_halign=text.align_right, text_valign=text.align_center)
+        array.push(dest, ZArea.new(bx, d, bornT, top, bottom))
+        if array.size(dest) > zLimit
+            ZArea oldest = array.shift(dest)
+            box.delete(oldest.id)
+    0
+
+// An already crossed level is consumed even if the user's sweep-mode
+// filter rejects it. A later newly formed fractal may create a new pool.
+zConsume(array<float> pools, int d, float extreme, float c) =>
+    float ref = na
+    int n = array.size(pools)
+    if n > 0
+        for j = n - 1 to 0
+            float level = array.get(pools, j)
+            if d * (level - extreme) >= syminfo.mintick * 0.5
+                bool reclaim = d * (c - level) > 0
+                bool outside = d * (level - c) > 0
+                bool eligible = zSweepMode == "Любое" or zSweepMode == "Тенью с возвратом" and reclaim or zSweepMode == "Закрытием за уровнем" and outside
+                if eligible
+                    // If several levels are swept, use the outermost of
+                    // the eligible ones (lowest for bull, highest for bear).
+                    if na(ref) or d * (level - ref) < 0
+                        ref := level
+                array.remove(pools, j)
+    ref
+
+zAddPool(array<float> pools, float level) =>
+    if not array.includes(pools, level)
+        array.push(pools, level)
+        if array.size(pools) > 500
+            array.shift(pools)
+    0
+
+// Strict symmetric fractal, evaluated after the sweep check for this hour.
+// A 3-bar level is known after one right candle; a 5-bar level after two.
+zFractals(float h, float l) =>
+    int n = zFractalMode == "5 свечей" ? 5 : 3
+    int mid = int(n / 2)
+    array.push(zRecentHigh, h)
+    array.push(zRecentLow, l)
+    if array.size(zRecentHigh) > n
+        array.shift(zRecentHigh)
+        array.shift(zRecentLow)
+    if array.size(zRecentHigh) == n
+        float ph = array.get(zRecentHigh, mid)
+        float pl = array.get(zRecentLow, mid)
+        bool isHigh = true
+        bool isLow = true
+        for j = 0 to n - 1
+            if j != mid
+                isHigh := isHigh and ph > array.get(zRecentHigh, j)
+                isLow := isLow and pl < array.get(zRecentLow, j)
+        if isHigh
+            zAddPool(zHighPools, ph)
+        if isLow
+            zAddPool(zLowPools, pl)
+    0
+
+// Each new sweep is evaluated separately. An unfinished multibar pattern
+// must not block a new wick OB or a new manipulation candle.
+// The three kinds are mutually exclusive per individual sweep.
+zHour(array<ZCandidate> pending, int d, int t, int tc, float o, float h, float l, float c, float refLevel, int rightT) =>
+    float rawExtreme = d == 1 ? l : h
+    bool sweep = not na(refLevel)
+    bool reversedBody = d * (c - o) > 0
+    bool oppositeBody = d * (c - o) < 0
+
+    // First process all PREVIOUS manipulation candles. The present candle
+    // may complete a pattern and independently create a new wick OB.
+    int n = array.size(pending)
+    if n > 0
+        for j = n - 1 to 0
+            ZCandidate a = array.get(pending, j)
+            a.age += 1
+            if zWait > 0 and a.age > zWait
+                array.remove(pending, j)
+            else
+                if d * (rawExtreme - a.extreme) < 0
+                    a.extreme := rawExtreme
+                // The aggregate retracement fully covers the manipulating
+                // body. Equality at the opening is a complete cover.
+                bool absorbed = d * (c - a.entry) >= 0 and d * (c - a.swept) > 0 and reversedBody
+                if absorbed
+                    bool classic = a.age == 1
+                    bool enabled = classic ? zClassic : zMulti
+                    string kind = classic ? "OB 1H · 2C" : "OB 1H · Multi"
+                    if enabled and zOB
+                        zAddArea(zObs, d, a.started, tc, d == 1 ? a.entry : a.extreme, d == 1 ? a.extreme : a.entry, kind, rightT)
+                    array.remove(pending, j)
+
+    // Wick OB: the wick alone crosses the previously unswept reference
+    // and the candle body is on the reclaimed side of the level.
+    bool wickOB = sweep and reversedBody and d * (o - refLevel) >= 0 and d * (c - refLevel) > 0 and d * (o - rawExtreme) > 0
+    if wickOB
+        if zWick and zOB
+            zAddArea(zObs, d, t, tc, d == 1 ? o : rawExtreme, d == 1 ? rawExtreme : o, "OB 1H · Wick", rightT)
+    else if sweep and oppositeBody and (zClassic or zMulti)
+        // Each opposite-colored sweep gets its own absorption candidate.
+        // No structural-trend requirement.
+        array.push(pending, ZCandidate.new(t, 0, o, rawExtreme, refLevel))
+        // Explicit resource limit even with an unlimited waiting period.
+        if array.size(pending) > 100
+            array.shift(pending)
+    0
+
+zMaintain(array<ZArea> dest, int rightT, int barT, float h, float l) =>
+    int n = array.size(dest)
+    if n > 0
+        for j = n - 1 to 0
+            ZArea a = array.get(dest, j)
+            bool invalid = a.d == 1 ? l < a.bottom : h > a.top
+            bool kill = barT >= a.born and zObDelete and invalid
+            if kill
+                box.delete(a.id)
+                array.remove(dest, j)
+            else
+                box.set_right(a.id, math.max(a.born, rightT))
+    0
+
+int zSec = timeframe.in_seconds()
+bool zSupported = timeframe.isintraday and zSec >= 60 and zSec <= 3600 and 3600 % zSec == 0
+int zRight = time_close + zSec * 1000 * zExtend
+// H1 data are offset by one with lookahead_on for lower chart intervals.
+[zhT, zhTC, zhO, zhH, zhL, zhC] = request.security(syminfo.tickerid, "60", [time[1], time_close[1], open[1], high[1], low[1], close[1]], lookahead=barmerge.lookahead_on)
+
+if barstate.isconfirmed and zSupported and zOB
+    int ht = zSec == 3600 ? time : zhT
+    int htc = zSec == 3600 ? time_close : zhTC
+    float ho = zSec == 3600 ? open : zhO
+    float hh = zSec == 3600 ? high : zhH
+    float hl = zSec == 3600 ? low : zhL
+    float hc = zSec == 3600 ? close : zhC
+    if not na(ht) and (na(zLastHour) or ht > zLastHour)
+        if zOB
+            float lowRef = zConsume(zLowPools, 1, hl, hc)
+            float highRef = zConsume(zHighPools, -1, hh, hc)
+            zHour(zLong, 1, ht, htc, ho, hh, hl, hc, lowRef, zRight)
+            zHour(zShort, -1, ht, htc, ho, hh, hl, hc, highRef, zRight)
+            zFractals(hh, hl)
+        zLastHour := ht
+    zMaintain(zObs, zRight, time, high, low)
