@@ -1,0 +1,737 @@
+//@version=6
+indicator("SMC TT — Sweep BOS FVG Research 2.1", shorttitle="TT Research 2.1", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=500, behind_chart=false)
+
+// Same-timeframe research indicator. No external/internal trend classification,
+// trade execution, or higher timeframe requests. All events on closed bars.
+string gL = "Ликвидность"
+int lr = input.int(2, "Свечей слева и справа (1 = 3, 2 = 5)", minval=1, maxval=2, group=gL)
+string mode = input.string("Тенью или телом", "Снятие", options=["Тенью или телом", "Только тенью с возвратом"], group=gL)
+string gB = "Слом структуры"
+int br = input.int(2, "Свечей слева и справа (1 = 3, 2 = 5)", minval=1, maxval=2, group=gB)
+string breakMode = input.string("Закрытием", "Подтверждение слома", options=["Закрытием", "Тенью или телом"], group=gB)
+int waitB = input.int(20, "Максимум свечей от свипа до слома", minval=1, maxval=200, group=gB)
+string gF = "Имбаланс"
+int waitF = input.int(2, "Свечей после слома для подтверждения FVG", minval=0, maxval=10, group=gF)
+string gT = "Возможные цели"
+bool showTargets = input.bool(false, "Показывать цели по неснятой ликвидности", group=gT)
+int targetCount = input.int(2, "Количество целей", minval=1, maxval=3, group=gT)
+string gV = "Отображение"
+int historyLimit = input.int(40, "Количество завершённых сетапов на графике", minval=1, maxval=80, group=gV)
+int projection = input.int(15, "Длина отрезков целей (свечи)", minval=1, maxval=100, group=gV)
+color bull = input.color(color.rgb(39, 151, 92), "Бычий сетап", group=gV)
+color bear = input.color(color.rgb(203, 70, 74), "Медвежий сетап", group=gV)
+int opacity = input.int(84, "Прозрачность FVG", minval=0, maxval=100, group=gV)
+
+// TESTER INPUTS — isolated from the original setup logic.
+string gTest = "Тестер — виртуальные сделки"
+bool testShow = input.bool(true, "Показывать статистику", group=gTest)
+bool testShowPoints = input.bool(false, "Показывать пункты закрытых сделок", tooltip="Подпись +8 / -3 над или под закрытой сделкой и итог в таблице. 1 пункт = 1 единица цены, не 1 тик.", group=gTest)
+bool showTradeBoxes = input.bool(true, "Прямоугольники исполненных сделок", group=gTest)
+bool showTradeRR = input.bool(true, "Показывать RR внутри прямоугольников", group=gTest)
+int tradeBoxTransp = input.int(82, "Прозрачность прямоугольников сделок", minval=0, maxval=100, group=gTest)
+int tradeBoxLimit = input.int(100, "Количество сделок на графике", minval=1, maxval=200, group=gTest)
+string testTPMode = input.string("Фиксированный RR", "Тейк", options=["Фиксированный RR", "T1", "T2", "T3"], group=gTest)
+float testRR = input.float(2.0, "RR для фиксированного тейка", minval=0.1, step=0.1, group=gTest)
+string testSLMode = input.string("За первой свечой FVG", "Расположение стопа", options=["За свипом", "За первой свечой FVG"], group=gTest)
+int testSLTicks = input.int(1, "Отступ SL (тики)", minval=0, maxval=1000, group=gTest)
+int testExpiry = input.int(0, "Срок лимитки в свечах (0 = без срока)", minval=0, maxval=500, group=gTest)
+bool testCancelTP = input.bool(false, "Отменить лимитку при достижении TP до входа", group=gTest)
+float testCost = input.float(0.0, "Издержки на закрытую сделку (R)", minval=0.0, step=0.01, group=gTest)
+bool testDateFilter = input.bool(false, "Ограничить даты подтверждения сетапов", group=gTest)
+int testFrom = input.time(timestamp("01 Jan 2020 00:00 +0000"), "Начало", group=gTest)
+int testTo = input.time(timestamp("31 Dec 2099 23:59 +0000"), "Конец", group=gTest)
+
+// Optional trading window. Controls virtual orders only, never chart setups.
+string gHours = "Тестер — торговое время"
+bool testTimeFilter = input.bool(false, "Ограничивать торговое время", group=gHours)
+string testTradingHours = input.session("0900-1800", "Торговое окно (с / до)", tooltip="Начало включительно, окончание исключительно. Одинаковое время начала и конца = 24 часа. Поддерживаются окна через полночь.", group=gHours)
+string testTradingZone = input.string("Europe/Minsk", "Часовой пояс", options=["Europe/Minsk", "Europe/Berlin", "Europe/London", "America/New_York", "Etc/UTC"], group=gHours)
+string testWindowMode = input.string("Только внутри окна", "Ожидающие лимитки", options=["Только внутри окна", "Разрешить ожидание вне окна"], tooltip="Только внутри окна: выставление в окне, отмена на его границе. Разрешить ожидание вне окна: сетапы вне окна разрешены, но касание цены входа вне окна отменяет лимитку. В обоих режимах открытая позиция ведётся до TP/SL независимо от времени.", group=gHours)
+int windowStartMin = int(str.tonumber(str.substring(testTradingHours, 0, 2))) * 60 + int(str.tonumber(str.substring(testTradingHours, 2, 4)))
+int windowEndMin = int(str.tonumber(str.substring(testTradingHours, 5, 7))) * 60 + int(str.tonumber(str.substring(testTradingHours, 7, 9)))
+bool windowActive = testTimeFilter and windowStartMin != windowEndMin
+bool strictWindow = testWindowMode == "Только внутри окна"
+
+// Check the actual chart candle timestamps in the selected timezone, not
+// exchange/UTC clock hours or synthetic session-aligned candle timestamps.
+windowContains(int stamp) =>
+    bool allowed = false
+    if not na(stamp)
+        int m = hour(stamp, testTradingZone) * 60 + minute(stamp, testTradingZone)
+        allowed := windowStartMin == windowEndMin or (windowStartMin < windowEndMin ? m >= windowStartMin and m < windowEndMin : m >= windowStartMin or m < windowEndMin)
+    allowed
+
+// Identify each window by the local date on which it began. The previous
+// local midnight is recovered without assuming a day always has 24 hours.
+windowKey(int stamp) =>
+    int key = na
+    if not na(stamp)
+        int m = hour(stamp, testTradingZone) * 60 + minute(stamp, testTradingZone)
+        int localMidnight = timestamp(testTradingZone, year(stamp, testTradingZone), month(stamp, testTradingZone), dayofmonth(stamp, testTradingZone), 0, 0)
+        int reference = windowStartMin > windowEndMin and m < windowEndMin ? localMidnight - 1 : stamp
+        key := timestamp(testTradingZone, year(reference, testTradingZone), month(reference, testTradingZone), dayofmonth(reference, testTradingZone), 0, 0)
+    key
+
+// OHLC cannot identify the intrabar moment of a limit touch. Require the
+// full candle, including its last millisecond, to belong to one window.
+windowAllowsBar() =>
+    not windowActive or (timeframe.isintraday and not na(time_close) and windowContains(time) and windowContains(time_close - 1) and windowKey(time) == windowKey(time_close - 1))
+
+// Optional same-timeframe context filter. Does not alter setup discovery.
+string gQuality = "Тестер — фильтры качества"
+bool testSweepFvg = input.bool(false, "Свип с тестом встречного FVG", tooltip="Свеча свипа должна одновременно коснуться ранее сформированного FVG со стороны снятой ликвидности: бычьего для LONG, медвежьего для SHORT. FVG, полностью перекрытые до этой свечи, исключены. BOS и новый FVG для лимитки остаются обязательными.", group=gQuality)
+
+type Level
+    int idx
+    float price
+
+type Gap
+    int left
+    int born
+    float top
+    float bottom
+    float firstLow
+    float firstHigh
+
+// Independent context FVG, not the entry-setup candidate Gap.
+type ContextGap
+    float top
+    float bottom
+
+type Setup
+    int started = na
+    float extreme = na
+    Level swept = na
+    Level key = na
+    int broken = na
+    bool sweepFvgTouch = false
+    array<Gap> gaps = na
+
+type Drawing
+    line liq
+    line bos
+    label liqText
+    label bosText
+    box zone
+    array<line> targets
+    array<label> targetTexts
+    int born
+    int d
+    float top
+    float bottom
+    float extreme
+    bool openZone
+
+// TESTER STATE — not tied to the drawing retention limit.
+type TestTrade
+    int d
+    int born
+    float entry
+    float sl
+    float tp
+    float risk
+    bool filled = false
+    box tpBox = na
+    box slBox = na
+    label pointsLabel = na
+    int orderWindowKey = na
+
+type TestStats
+    int setups = 0
+    int orders = 0
+    int skippedTarget = 0
+    int skippedRisk = 0
+    int filled = 0
+    int expired = 0
+    int cancelledTP = 0
+    int tpCount = 0
+    int slCount = 0
+    int longTP = 0
+    int longSL = 0
+    int ambiguous = 0
+    float netR = 0.0
+    float grossWin = 0.0
+    float grossLoss = 0.0
+    // Reporting only: cumulative price-unit movement.
+    float moveWin = 0.0
+    float moveLoss = 0.0
+    int skippedWindow = 0
+    int cancelledWindow = 0
+    int skippedContext = 0
+
+var TestStats ts = TestStats.new()
+var array<TestTrade> trades = array.new<TestTrade>()
+// Visual retention is independent of the tester and FVG history.
+var array<TestTrade> tradeVisuals = array.new<TestTrade>()
+var table testTable = table.new(position.bottom_right, 2, testShowPoints ? 33 : 30, border_width=1)
+
+// Reporting only. Measure the actual available confirmation window on
+// processed closed chart candles, using the same timestamps as testRegister.
+var int reportFirstTime = na
+var int reportLastTime = na
+var int reportLastDay = na
+var int reportDaysWithBars = 0
+var int reportLastProcessed = na
+
+// Active prior FVGs, independent of chart drawing limits. Separate side caps.
+var array<ContextGap> contextBull = array.new<ContextGap>()
+var array<ContextGap> contextBear = array.new<ContextGap>()
+int contextLimit = 500
+var array<Level> liqHigh = array.new<Level>()
+var array<Level> liqLow = array.new<Level>()
+var array<Level> breakHigh = array.new<Level>()
+var array<Level> breakLow = array.new<Level>()
+var array<Drawing> drawings = array.new<Drawing>()
+var Setup longSetup = Setup.new()
+var Setup shortSetup = Setup.new()
+if barstate.isfirst
+    longSetup.gaps := array.new<Gap>()
+    shortSetup.gaps := array.new<Gap>()
+
+// Strict symmetric geometric extrema, not Swing/Sub/Minor labels.
+// These functions are called every bar, but registered only after close.
+pivotHigh(int r) =>
+    float v = na
+    if bar_index >= r * 2
+        bool ok = true
+        for j = 0 to r * 2
+            if j != r
+                ok := ok and high[r] > high[j]
+        if ok
+            v := high[r]
+    v
+
+pivotLow(int r) =>
+    float v = na
+    if bar_index >= r * 2
+        bool ok = true
+        for j = 0 to r * 2
+            if j != r
+                ok := ok and low[r] < low[j]
+        if ok
+            v := low[r]
+    v
+
+float lpH = pivotHigh(lr)
+float lpL = pivotLow(lr)
+float bpH = pivotHigh(br)
+float bpL = pivotLow(br)
+
+addLevel(array<Level> levels, int idx, float price) =>
+    if not na(price)
+        bool duplicate = false
+        int n = array.size(levels)
+        if n > 0
+            for j = n - 1 to 0
+                if array.get(levels, j).price == price
+                    duplicate := true
+                    break
+        if not duplicate
+            array.push(levels, Level.new(idx, price))
+            if array.size(levels) > 500
+                array.shift(levels)
+    0
+
+latest(array<Level> levels) =>
+    Level p = na
+    if array.size(levels) > 0
+        p := array.get(levels, array.size(levels) - 1)
+    p
+
+// Liquidity is consumed by first strict penetration, even if a wick-only
+// filter rejects that particular event. Return outermost eligible level.
+consume(array<Level> levels, int d, float extreme, float c) =>
+    Level chosen = na
+    int n = array.size(levels)
+    if n > 0
+        for j = n - 1 to 0
+            Level p = array.get(levels, j)
+            if d * (p.price - extreme) > 0
+                bool valid = mode == "Тенью или телом" or d * (c - p.price) > 0
+                if valid and (na(chosen) or d * (p.price - chosen.price) < 0)
+                    chosen := p
+                array.remove(levels, j)
+    chosen
+
+consumeBreak(array<Level> levels, int d, float price) =>
+    int n = array.size(levels)
+    if n > 0
+        for j = n - 1 to 0
+            Level p = array.get(levels, j)
+            if d * (price - p.price) > 0
+                array.remove(levels, j)
+    0
+
+// Check all previously confirmed, not fully filled FVGs on this candle.
+// Only an intersection on the swept side of the selected liquidity level
+// can qualify. Check before removal, so a first/full touch on the sweep
+// candle qualifies, but an FVG already filled on a previous bar cannot.
+contextProbe(array<ContextGap> zones, int d, Level swept, float h, float l) =>
+    bool matched = false
+    int n = array.size(zones)
+    if n > 0
+        for j = n - 1 to 0
+            ContextGap a = array.get(zones, j)
+            if not na(swept)
+                bool touched = h >= a.bottom and l <= a.top
+                bool onSweepSide = d == 1 ? a.bottom < swept.price : a.top > swept.price
+                if touched and onSweepSide
+                    matched := true
+            bool fullyFilled = d == 1 ? l <= a.bottom : h >= a.top
+            if fullyFilled
+                array.remove(zones, j)
+    matched
+
+contextAdd(array<ContextGap> zones, float top, float bottom) =>
+    if top > bottom
+        array.push(zones, ContextGap.new(top, bottom))
+        if array.size(zones) > contextLimit
+            array.shift(zones)
+    0
+
+method reset(Setup s) =>
+    s.started := na
+    s.extreme := na
+    s.swept := na
+    s.key := na
+    s.broken := na
+    s.sweepFvgTouch := false
+    array.clear(s.gaps)
+    0
+
+method start(Setup s, int d, Level swept, Level key, bool sweepFvgTouch) =>
+    if not na(swept) and not na(key)
+        float probe = breakMode == "Тенью или телом" ? (d == 1 ? high : low) : close
+        // Disallow a sweep and BOS in the same candle (order unknown).
+        if d * (key.price - probe) >= 0
+            s.reset()
+            s.started := bar_index
+            s.extreme := d == 1 ? low : high
+            s.sweepFvgTouch := sweepFvgTouch
+            s.swept := swept
+            s.key := key
+    0
+
+// Select the latest still untouched FVG formed after the sweep.
+// Older candidates remain available if a newer one was touched.
+method updateGaps(Setup s, int d) =>
+    int n = array.size(s.gaps)
+    if n > 0
+        for j = n - 1 to 0
+            Gap g = array.get(s.gaps, j)
+            if d == 1 ? low <= g.top : high >= g.bottom
+                array.remove(s.gaps, j)
+    if bar_index >= 2 and bar_index - 1 >= s.started
+        float top = d == 1 ? low : low[2]
+        float bottom = d == 1 ? high[2] : high
+        if top > bottom
+            array.push(s.gaps, Gap.new(bar_index - 2, bar_index, top, bottom, low[2], high[2]))
+    0
+
+leftSafe(int i) =>
+    math.max(i, bar_index - 9999)
+
+drawTargets(array<Level> levels, int d, array<line> ls, array<label> labs, color ink) =>
+    // Targets frozen at confirmation; only unswept levels beyond the
+    // confirmation candle extreme, ordered nearest to farthest.
+    float anchor = d == 1 ? high : low
+    if showTargets
+        for k = 1 to targetCount
+            Level best = na
+            int n = array.size(levels)
+            if n > 0
+                for j = 0 to n - 1
+                    Level p = array.get(levels, j)
+                    if d * (p.price - anchor) > 0 and (na(best) or d * (p.price - best.price) < 0)
+                        best := p
+            if na(best)
+                break
+            int right = bar_index + projection
+            line tl = line.new(bar_index, best.price, right, best.price, color=color.new(ink, 15), style=line.style_dashed)
+            label lb = label.new(right, best.price, "T" + str.tostring(k), style=label.style_none, textcolor=ink, size=size.small)
+            array.push(ls, tl)
+            array.push(labs, lb)
+            anchor := best.price
+    0
+
+// TESTER — exact same target ordering as original drawTargets(), but independent
+// of the visual targets checkbox. All prices are frozen at setup confirmation.
+testLiquidityTarget(array<Level> levels, int d, int number) =>
+    float anchor = d == 1 ? high : low
+    float result = na
+    for k = 1 to number
+        float best = na
+        int n = array.size(levels)
+        if n > 0
+            for j = 0 to n - 1
+                float p = array.get(levels, j).price
+                if d * (p - anchor) > 0 and (na(best) or d * (p - best) < 0)
+                    best := p
+        if na(best)
+            result := na
+            break
+        result := best
+        anchor := best
+    result
+
+testRegister(Setup s, int d, Gap g, array<Level> levels) =>
+    int signalTime = na(time_close) ? time : time_close
+    if not testDateFilter or (signalTime >= testFrom and signalTime <= testTo)
+        ts.setups += 1
+        if testSweepFvg and not s.sweepFvgTouch
+            ts.skippedContext += 1
+        else if windowActive and (not timeframe.isintraday or (strictWindow and not windowContains(signalTime)))
+            ts.skippedWindow += 1
+        else
+            float e = d == 1 ? g.top : g.bottom
+            float stopAnchor = testSLMode == "За свипом" ? s.extreme : (d == 1 ? g.firstLow : g.firstHigh)
+            float stop = math.round_to_mintick(stopAnchor - d * testSLTicks * syminfo.mintick)
+            float risk = d * (e - stop)
+            if risk <= 0
+                ts.skippedRisk += 1
+            else
+                int number = testTPMode == "T1" ? 1 : testTPMode == "T2" ? 2 : 3
+                float target = testTPMode == "Фиксированный RR" ? math.round_to_mintick(e + d * risk * testRR) : testLiquidityTarget(levels, d, number)
+                if na(target) or d * (target - e) <= 0
+                    ts.skippedTarget += 1
+                else
+                    TestTrade t = TestTrade.new(d, bar_index, e, stop, target, risk)
+                    if windowActive and strictWindow
+                        t.orderWindowKey := windowKey(signalTime)
+                    array.push(trades, t)
+                    ts.orders += 1
+    0
+
+// VISUALS ONLY. No changes to order processing or statistics.
+testOpenBoxes(TestTrade t) =>
+    if showTradeBoxes
+        // At most 200 pairs + 80 original FVG boxes = 480 objects.
+        if array.size(tradeVisuals) >= tradeBoxLimit
+            TestTrade oldest = array.shift(tradeVisuals)
+            if not na(oldest.tpBox)
+                box.delete(oldest.tpBox)
+                oldest.tpBox := na
+            if not na(oldest.slBox)
+                box.delete(oldest.slBox)
+                oldest.slBox := na
+            if not na(oldest.pointsLabel)
+                label.delete(oldest.pointsLabel)
+                oldest.pointsLabel := na
+        float rr = math.abs(t.tp - t.entry) / t.risk
+        string side = t.d == 1 ? "LONG" : "SHORT"
+        string rrText = showTradeRR ? side + " | RR 1:" + str.tostring(rr, "#.##") : ""
+        string slText = showTradeRR ? "SL 1R" : ""
+        t.tpBox := box.new(bar_index, math.max(t.entry, t.tp), bar_index + 1, math.min(t.entry, t.tp), bgcolor=color.new(bull, tradeBoxTransp), border_color=color.new(bull, 100), border_width=0, text=rrText, text_color=bull, text_size=size.small, text_halign=text.align_center)
+        t.slBox := box.new(bar_index, math.max(t.entry, t.sl), bar_index + 1, math.min(t.entry, t.sl), bgcolor=color.new(bear, tradeBoxTransp), border_color=color.new(bear, 100), border_width=0, text=slText, text_color=bear, text_size=size.small, text_halign=text.align_center)
+        array.push(tradeVisuals, t)
+    0
+
+testUpdateBoxes(TestTrade t) =>
+    if not na(t.tpBox)
+        box.set_right(t.tpBox, bar_index + 1)
+        box.set_right(t.slBox, bar_index + 1)
+    0
+
+testCloseBoxes(TestTrade t, bool win) =>
+    if not na(t.tpBox)
+        // Keep the exit candle inside the rectangle, including same-bar exits.
+        testUpdateBoxes(t)
+        box.set_bgcolor(t.tpBox, color.new(bull, win ? math.max(tradeBoxTransp - 15, 0) : math.max(tradeBoxTransp, 95)))
+        box.set_bgcolor(t.slBox, color.new(bear, win ? math.max(tradeBoxTransp, 95) : math.max(tradeBoxTransp - 15, 0)))
+    0
+
+// VISUAL ONLY: mark actual movement once a displayed trade closes.
+// Reserve enough labels for the original sweep/BOS/target drawings,
+// including the temporary newest setup before history cleanup.
+testDrawPoints(TestTrade t, bool win, float exitPrice, float movement) =>
+    if testShowPoints and not na(t.tpBox)
+        int originalReserve = (historyLimit + 1) * (2 + (showTargets ? targetCount : 0))
+        int pointLabelLimit = math.min(tradeBoxLimit, 500 - originalReserve)
+        int visiblePoints = 0
+        for obj in tradeVisuals
+            if not na(obj.pointsLabel)
+                visiblePoints += 1
+        if visiblePoints >= pointLabelLimit
+            for obj in tradeVisuals
+                if not na(obj.pointsLabel)
+                    label.delete(obj.pointsLabel)
+                    obj.pointsLabel := na
+                    break
+        bool above = (win and t.d == 1) or (not win and t.d == -1)
+        color ink = movement >= 0 ? bull : bear
+        string txt = (movement > 0 ? "+" : "") + str.tostring(movement, "#.##")
+        // Center horizontally on the actual life of the trade rectangle.
+        int centerX = math.max(leftSafe(int(math.floor((box.get_left(t.tpBox) + box.get_right(t.tpBox)) / 2.0))), box.get_left(t.tpBox))
+        float labelPrice = win ? t.tp : t.sl
+        t.pointsLabel := label.new(centerX, labelPrice, txt, xloc=xloc.bar_index, yloc=yloc.price, style=above ? label.style_label_down : label.style_label_up, color=color.new(ink, 100), textcolor=ink, size=size.small)
+    0
+
+testFinish(TestTrade t, bool win, float exitPrice) =>
+    testCloseBoxes(t, win)
+    float result = t.d * (exitPrice - t.entry) / t.risk - testCost
+    ts.netR += result
+    // Raw price movement is independent of the existing R-based result.
+    float movement = t.d * (exitPrice - t.entry)
+    ts.moveWin += math.max(movement, 0.0)
+    ts.moveLoss += math.max(-movement, 0.0)
+    testDrawPoints(t, win, exitPrice, movement)
+    if result > 0
+        ts.grossWin += result
+    else if result < 0
+        ts.grossLoss += -result
+    if win
+        ts.tpCount += 1
+        if t.d == 1
+            ts.longTP += 1
+    else
+        ts.slCount += 1
+        if t.d == 1
+            ts.longSL += 1
+    0
+
+// Process only previously registered orders; no fill on confirmation bar.
+// Multiple independent virtual positions and orders are allowed.
+// Fill at limit even on favorable gaps (conservative, no improvement).
+// An opening gap through SL is booked at the opening price, not ideal SL.
+// On ambiguous intrabar SL+TP, SL wins. Entry-bar TP requires open-fill
+// or a close beyond target; an ambiguous wick alone is not credited.
+testAdvance() =>
+    bool sessionBar = windowAllowsBar()
+    int sessionKey = windowActive and strictWindow and sessionBar ? windowKey(time) : na
+    int n = array.size(trades)
+    if n > 0
+        for j = n - 1 to 0
+            TestTrade t = array.get(trades, j)
+            if bar_index > t.born
+                int d = t.d
+                bool wasFilled = t.filled
+                bool entryTouched = d == 1 ? low <= t.entry : high >= t.entry
+                bool atOpen = d * (open - t.entry) <= 0
+                bool stopTouched = d == 1 ? low <= t.sl : high >= t.sl
+                bool targetTouched = d == 1 ? high >= t.tp : low <= t.tp
+                bool stopAtOpen = d * (open - t.sl) <= 0
+                bool targetAtOpen = d * (open - t.tp) >= 0
+                bool remove = false
+                if not wasFilled
+                    // Optional cancellation only if TP is demonstrably first,
+                    // or there was no entry touch at all on this bar.
+                    if windowActive and ((strictWindow and (not sessionBar or sessionKey != t.orderWindowKey)) or (not strictWindow and not sessionBar and entryTouched))
+                        ts.cancelledWindow += 1
+                        remove := true
+                    else if testExpiry > 0 and bar_index - t.born > testExpiry
+                        ts.expired += 1
+                        remove := true
+                    else if testCancelTP and targetTouched and (targetAtOpen or not entryTouched)
+                        ts.cancelledTP += 1
+                        remove := true
+                    else if entryTouched
+                        t.filled := true
+                        ts.filled += 1
+                        testOpenBoxes(t)
+                if not remove and t.filled
+                    testUpdateBoxes(t)
+                    if stopAtOpen
+                        testFinish(t, false, open)
+                        remove := true
+                    else if wasFilled and targetAtOpen
+                        testFinish(t, true, t.tp)
+                        remove := true
+                    else if stopTouched
+                        if targetTouched
+                            ts.ambiguous += 1
+                        testFinish(t, false, t.sl)
+                        remove := true
+                    else if targetTouched
+                        bool canCreditTP = wasFilled or atOpen or d * (close - t.tp) >= 0
+                        if canCreditTP
+                            testFinish(t, true, t.tp)
+                            remove := true
+                        else
+                            ts.ambiguous += 1
+                if not remove and not t.filled and testExpiry > 0 and bar_index - t.born >= testExpiry
+                    ts.expired += 1
+                    remove := true
+                // On an ending candle, permit a valid intrabar fill first;
+                // otherwise cancel the waiting order at the window boundary.
+                if not remove and not t.filled and windowActive and strictWindow and (not windowContains(time_close) or windowKey(time_close) != t.orderWindowKey)
+                    ts.cancelledWindow += 1
+                    remove := true
+                if remove
+                    array.remove(trades, j)
+    0
+
+testFmt(float x) =>
+    str.tostring(x, "#.##")
+
+testRow(int r, string name, string value, color ink) =>
+    table.cell(testTable, 0, r, name, text_color=color.white, bgcolor=color.rgb(35, 40, 49), text_size=size.small, text_halign=text.align_left)
+    table.cell(testTable, 1, r, value, text_color=ink, bgcolor=color.rgb(25, 30, 39), text_size=size.small, text_halign=text.align_right)
+    0
+
+testRender() =>
+    if testShow
+        int closed = ts.tpCount + ts.slCount
+        int pending = ts.orders - ts.filled - ts.expired - ts.cancelledTP - ts.cancelledWindow
+        int opened = ts.filled - closed
+        color neutral = color.white
+        color pnl = ts.netR >= 0 ? color.lime : color.red
+        string pf = ts.grossLoss > 0 ? testFmt(ts.grossWin / ts.grossLoss) : ts.grossWin > 0 ? "∞" : "—"
+        testRow(0, "TT Research | " + timeframe.period, testTPMode == "Фиксированный RR" ? "1:" + testFmt(testRR) : testTPMode, color.aqua)
+        testRow(1, "Свинг ликв. / BOS", str.tostring(lr * 2 + 1) + " / " + str.tostring(br * 2 + 1), neutral)
+        testRow(2, "Подтверждённые сетапы", str.tostring(ts.setups), neutral)
+        testRow(3, "Лимитки выставлены", str.tostring(ts.orders), neutral)
+        testRow(4, "Нет цели / риск ≤ 0", str.tostring(ts.skippedTarget) + " / " + str.tostring(ts.skippedRisk), neutral)
+        testRow(5, "Лимитки исполнены", str.tostring(ts.filled), neutral)
+        testRow(6, "Лимитки ожидают", str.tostring(pending), neutral)
+        testRow(7, "Отмена: срок / TP до входа", str.tostring(ts.expired) + " / " + str.tostring(ts.cancelledTP), neutral)
+        testRow(8, "Открытые позиции", str.tostring(opened), neutral)
+        testRow(9, "Закрытые сделки", str.tostring(closed), neutral)
+        testRow(10, "TP", str.tostring(ts.tpCount), color.lime)
+        testRow(11, "SL", str.tostring(ts.slCount), color.red)
+        testRow(12, "Winrate (TP / закрытые)", closed > 0 ? testFmt(100.0 * ts.tpCount / closed) + "%" : "—", neutral)
+        testRow(13, "LONG: TP / SL", str.tostring(ts.longTP) + " / " + str.tostring(ts.longSL), neutral)
+        testRow(14, "SHORT: TP / SL", str.tostring(ts.tpCount - ts.longTP) + " / " + str.tostring(ts.slCount - ts.longSL), neutral)
+        testRow(15, "Результат закрытых, R", testFmt(ts.netR), pnl)
+        testRow(16, "Средний результат, R", closed > 0 ? testFmt(ts.netR / closed) : "—", pnl)
+        testRow(17, "Profit Factor", pf, neutral)
+        testRow(18, "Неоднозначные OHLC-бары", str.tostring(ts.ambiguous), neutral)
+        testRow(19, "Издержки на сделку, R", testFmt(testCost), neutral)
+        testRow(20, "Период подтверждений", not testDateFilter ? "Вся загруженная история" : testFrom > testTo ? "Ошибка дат" : str.format_time(testFrom, "yyyy-MM-dd", "UTC") + " — " + str.format_time(testTo, "yyyy-MM-dd", "UTC"), neutral)
+        testRow(21, "Фильтры качества", testSweepFvg ? "Свип + встречный FVG" : "ВЫКЛ (база)", color.aqua)
+        testRow(22, "Расположение SL", testSLMode, neutral)
+        // Calendar dates are inclusive and UTC, matching the date-filter row.
+        int calendarDays = na(reportFirstTime) ? 0 : int(math.floor(reportLastTime / 86400000.0)) - int(math.floor(reportFirstTime / 86400000.0)) + 1
+        testRow(23, "Начало теста (UTC)", na(reportFirstTime) ? "—" : str.format_time(reportFirstTime, "dd.MM.yyyy", "UTC"), neutral)
+        testRow(24, "Конец периода (UTC)", na(reportLastTime) ? "—" : str.format_time(reportLastTime, "dd.MM.yyyy", "UTC"), neutral)
+        testRow(25, "Дней (календ. / с барами)", str.tostring(calendarDays) + " / " + str.tostring(reportDaysWithBars), neutral)
+        testRow(26, "История обработана до (UTC)", na(reportLastProcessed) ? "—" : str.format_time(reportLastProcessed, "dd.MM.yyyy HH:mm", "UTC"), neutral)
+        if testShowPoints
+            float moveNet = ts.moveWin - ts.moveLoss
+            testRow(27, "Прибыль движения, п.", testFmt(ts.moveWin), color.lime)
+            testRow(28, "Потери движения, п.", testFmt(-ts.moveLoss), color.red)
+            testRow(29, "Итог движения, п.", testFmt(moveNet), moveNet >= 0 ? color.lime : color.red)
+        int windowRow = testShowPoints ? 30 : 27
+        string hoursText = str.substring(testTradingHours, 0, 2) + ":" + str.substring(testTradingHours, 2, 4) + "–" + str.substring(testTradingHours, 5, 7) + ":" + str.substring(testTradingHours, 7, 9)
+        string windowStatus = not testTimeFilter ? "ВЫКЛ" : not windowActive ? "24 часа" : not timeframe.isintraday ? "Только внутридневные ТФ" : hoursText + " | " + testTradingZone
+        testRow(windowRow, "Торговое окно", windowStatus, color.aqua)
+        testRow(windowRow + 1, "Вне окна: сетапы / отмены", str.tostring(ts.skippedWindow) + " / " + str.tostring(ts.cancelledWindow), neutral)
+        testRow(windowRow + 2, "Отсеяно: нет теста FVG", str.tostring(ts.skippedContext), neutral)
+    else
+        table.clear(testTable, 0, 0, 1, testShowPoints ? 32 : 29)
+    0
+
+drawSetup(Setup s, int d, Gap g, array<Level> targetLevels) =>
+    color ink = d == 1 ? bull : bear
+    line sl = line.new(leftSafe(s.swept.idx), s.swept.price, s.started, s.swept.price, color=ink, style=line.style_dotted)
+    line bl = line.new(leftSafe(s.key.idx), s.key.price, s.broken, s.key.price, color=ink, style=line.style_dotted)
+    label st = label.new(int((leftSafe(s.swept.idx) + s.started) / 2), s.swept.price, "Sweep", style=label.style_none, textcolor=ink, size=size.small)
+    label bt = label.new(int((leftSafe(s.key.idx) + s.broken) / 2), s.key.price, "BOS", style=label.style_none, textcolor=ink, size=size.small)
+    box bx = box.new(leftSafe(g.left), g.top, bar_index + 1, g.bottom, bgcolor=color.new(ink, opacity), border_color=color.new(ink, 100), border_width=0, text="FVG " + timeframe.period, text_color=ink, text_size=size.small, text_halign=text.align_right)
+    array<line> tls = array.new<line>()
+    array<label> tlabs = array.new<label>()
+    drawTargets(targetLevels, d, tls, tlabs, ink)
+    testRegister(s, d, g, targetLevels)
+    array.push(drawings, Drawing.new(sl, bl, st, bt, bx, tls, tlabs, bar_index, d, g.top, g.bottom, s.extreme, true))
+    if array.size(drawings) > historyLimit
+        Drawing old = array.shift(drawings)
+        line.delete(old.liq)
+        line.delete(old.bos)
+        label.delete(old.liqText)
+        label.delete(old.bosText)
+        box.delete(old.zone)
+        for obj in old.targets
+            line.delete(obj)
+        for obj in old.targetTexts
+            label.delete(obj)
+    0
+
+method advance(Setup s, int d, array<Level> targetLevels) =>
+    if not na(s.started)
+        float extreme = d == 1 ? low : high
+        if d * (extreme - s.extreme) < 0 or (na(s.broken) and bar_index - s.started > waitB)
+            s.reset()
+        else
+            s.updateGaps(d)
+            float probe = breakMode == "Тенью или телом" ? (d == 1 ? high : low) : close
+            if na(s.broken) and bar_index > s.started and d * (probe - s.key.price) > 0
+                s.broken := bar_index
+            if not na(s.broken)
+                if array.size(s.gaps) > 0
+                    Gap g = array.get(s.gaps, array.size(s.gaps) - 1)
+                    drawSetup(s, d, g, targetLevels)
+                    s.reset()
+                else if bar_index - s.broken >= waitF
+                    s.reset()
+    0
+
+maintain() =>
+    int n = array.size(drawings)
+    if n > 0
+        for j = 0 to n - 1
+            Drawing a = array.get(drawings, j)
+            if a.openZone and bar_index > a.born
+                bool touch = a.d == 1 ? low <= a.top : high >= a.bottom
+                bool invalid = a.d == 1 ? low < a.extreme : high > a.extreme
+                if touch or invalid
+                    box.set_right(a.zone, bar_index)
+                    a.openZone := false
+                else
+                    box.set_right(a.zone, bar_index + 1)
+    0
+
+if barstate.isconfirmed
+    // Observation only: no gating or modification of the tester or setup engine.
+    int reportTime = na(time_close) ? time : time_close
+    reportLastProcessed := reportTime
+    if not testDateFilter or (reportTime >= testFrom and reportTime <= testTo)
+        if na(reportFirstTime)
+            reportFirstTime := reportTime
+        reportLastTime := reportTime
+        int reportDay = int(math.floor(reportTime / 86400000.0))
+        if na(reportLastDay) or reportDay != reportLastDay
+            reportDaysWithBars += 1
+            reportLastDay := reportDay
+    testAdvance()
+    // Snapshot the most recent unbroken opposing pivot before the current bar
+    // consumes any break levels. No retrospective selection after the sweep.
+    Level upKey = latest(breakHigh)
+    Level dnKey = latest(breakLow)
+    Level lowSweep = consume(liqLow, 1, low, close)
+    Level highSweep = consume(liqHigh, -1, high, close)
+    // Capture only the current sweep candle's interaction with EXISTING FVGs.
+    // Always consume full fills when the filter is active, even without sweep.
+    bool lowContext = false
+    bool highContext = false
+    if testSweepFvg
+        lowContext := contextProbe(contextBull, 1, lowSweep, high, low)
+        highContext := contextProbe(contextBear, -1, highSweep, high, low)
+    consumeBreak(breakHigh, 1, breakMode == "Тенью или телом" ? high : close)
+    consumeBreak(breakLow, -1, breakMode == "Тенью или телом" ? low : close)
+
+    maintain()
+    longSetup.advance(1, liqHigh)
+    shortSetup.advance(-1, liqLow)
+
+    // One active candidate per direction. A deeper sweep cancels the old
+    // candidate in advance() and may seed a new one here.
+    if na(longSetup.started)
+        longSetup.start(1, lowSweep, upKey, lowContext)
+    if na(shortSetup.started)
+        shortSetup.start(-1, highSweep, dnKey, highContext)
+
+    // Register the pivots only after processing all events of this bar.
+    addLevel(liqHigh, bar_index - lr, lpH)
+    addLevel(liqLow, bar_index - lr, lpL)
+    addLevel(breakHigh, bar_index - br, bpH)
+    addLevel(breakLow, bar_index - br, bpL)
+
+    // Register the new 3-candle context gaps LAST: current candle cannot
+    // retroactively qualify its own liquidity sweep using a new gap.
+    if testSweepFvg and bar_index >= 2
+        if low > high[2]
+            contextAdd(contextBull, low, high[2])
+        if high < low[2]
+            contextAdd(contextBear, low[2], high)
+
+if barstate.islast
+    testRender()
