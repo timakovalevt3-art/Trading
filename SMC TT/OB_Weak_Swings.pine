@@ -19,10 +19,10 @@ color zBear = input.color(color.rgb(211, 76, 80), "Медвежьи зоны", g
 int zObTransparency = input.int(78, "Прозрачность OB", minval=0, maxval=100, group=gz)
 
 // Independent, observational weak-swing annotation.
-string gw = "Слабые свинги — Weak"
-bool wShow = input.bool(true, "Показывать Weak", group=gw)
+string gw = "Слабые свинги — weak"
+bool wShow = input.bool(true, "Показывать weak high / weak low", group=gw)
 string wSize = input.string("5 свечей", "Размер слабого свинга", options=["3 свечи", "5 свечей"], group=gw)
-int wLabelLimit = input.int(200, "Максимум подписей Weak", minval=1, maxval=500, group=gw)
+int wLabelLimit = input.int(200, "Максимум подписей weak", minval=1, maxval=500, group=gw)
 int wRadius = wSize == "5 свечей" ? 2 : 1
 int wZoneLimit = 500
 
@@ -93,6 +93,16 @@ wProbe(array<WZone> zones, bool isFvg, float h, float l) =>
                 array.remove(zones, j)
     [bullTouch, bearTouch]
 
+// Anchor each annotation at the exact price and index of the pivot.
+wAddLabel(int pivotIndex, float pivotPrice, bool swingHigh) =>
+    if array.size(wLabels) >= wLabelLimit
+        label.delete(array.shift(wLabels))
+    string txt = swingHigh ? "weak high" : "weak low"
+    string tip = swingHigh ? "Слабый максимум: не протестирована ранее существовавшая медвежья зона OB/FVG" : "Слабый минимум: не протестирована ранее существовавшая бычья зона OB/FVG"
+    label lb = label.new(pivotIndex, pivotPrice, txt, xloc=xloc.bar_index, yloc=yloc.price, style=swingHigh ? label.style_label_down : label.style_label_up, color=color.new(color.red, 100), textcolor=color.red, size=size.small, tooltip=tip)
+    array.push(wLabels, lb)
+    0
+
 // Strict symmetric swing, deliberately independent of the OB liquidity size.
 // Classification uses the saved contact state of the CENTER candle, not
 // the current state of zones when the right-hand candles confirm the swing.
@@ -106,12 +116,10 @@ wMark(int r, bool bullTouch, bool bearTouch) =>
                 isLow := isLow and low[r] < low[j]
         bool weakHigh = isHigh and not bearTouch
         bool weakLow = isLow and not bullTouch
-        if weakHigh or weakLow
-            if array.size(wLabels) >= wLabelLimit
-                label.delete(array.shift(wLabels))
-            string tip = weakHigh and weakLow ? "Слабый максимум и минимум: нет касания соответствующих OB/FVG" : weakHigh ? "Слабый максимум: не протестирована ранее существовавшая медвежья зона OB/FVG" : "Слабый минимум: не протестирована ранее существовавшая бычья зона OB/FVG"
-            label lb = label.new(bar_index - r, low[r], "Weak", xloc=xloc.bar_index, yloc=yloc.belowbar, style=label.style_label_up, color=color.new(color.red, 100), textcolor=color.red, size=size.small, tooltip=tip)
-            array.push(wLabels, lb)
+        if weakHigh
+            wAddLabel(bar_index - r, high[r], true)
+        if weakLow
+            wAddLabel(bar_index - r, low[r], false)
     0
 
 zAddArea(array<ZArea> dest, int d, int leftT, int bornT, float top, float bottom, string kind, int rightT) =>
